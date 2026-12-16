@@ -196,7 +196,7 @@ class SoftmaxParameter(SurvivalParameter):
 # each sample is evaluated only at its own m times (see BaseSurvivalModule).
 TIME_MODES = frozenset({
     "failure", "survival", "density", "hazard", "survival_and_density",
-    "cif", "cs_density", "cs_hazard", "latent_survival",
+    "cif", "cs_density", "cs_hazard", "module_conditional_survival",
 })
 
 # survival_and_density returns this pair of quantities, each shaped, checked
@@ -274,10 +274,10 @@ class BaseSurvivalModule(torch.nn.Module):
     finiteness or monotonicity; the estimator's TorchModel checks finiteness.
 
     Cause-specific modes ``cif``, ``cs_density``, ``cs_hazard``, and
-    ``latent_survival`` describe ``n_causes`` competing events and append a
+    ``module_conditional_survival`` describe ``n_causes`` competing events and append a
     trailing cause axis: ``(n_samples, n_times, n_causes)`` for a time vector
     and ``(n_samples, n_causes)`` for a scalar time. ``cif`` and
-    ``latent_survival`` are clamped to [0, 1]. Single-risk modules have
+    ``module_conditional_survival`` are clamped to [0, 1]. Single-risk modules have
     ``n_causes = 1`` and their defaults are the corresponding all-cause
     quantities (failure, density, hazard, survival) with a unit cause axis,
     so every module can be used where a one-cause competing model is expected.
@@ -302,10 +302,10 @@ class BaseSurvivalModule(torch.nn.Module):
         "cif",
         "cs_density",
         "cs_hazard",
-        "latent_survival",
+        "module_conditional_survival",
     }
     # modes whose output carries a trailing axis of length n_causes
-    cause_modes = {"cif", "cs_density", "cs_hazard", "latent_survival"}
+    cause_modes = {"cif", "cs_density", "cs_hazard", "module_conditional_survival"}
     # number of competing causes; single-risk modules are one-cause models
     n_causes = 1
     # modes whose methods accept per-sample times (n_samples, m) directly;
@@ -524,7 +524,7 @@ class BaseSurvivalModule(torch.nn.Module):
 
             # check for values above 1
             ret_max = ret.max().item()
-            if mode in {"failure", "survival", "cif", "latent_survival"} and ret_max > 1:
+            if mode in {"failure", "survival", "cif", "module_conditional_survival"} and ret_max > 1:
                 msg = f"Found {(ret > 1).sum().item()} values greater than 1.0 in {mode} survival output  of {self.__class__.__name__} with maximum value {ret_max} (exceeding 1.0 by {ret_max - 1.0})"
                 if ret_max - 1.0 < 1e6:
                     warn(msg)
@@ -532,7 +532,7 @@ class BaseSurvivalModule(torch.nn.Module):
                     raise RuntimeError(msg)
 
         # clamping results to correct mistakes due to numerical instability
-        if mode in {"failure", "survival", "cif", "latent_survival"}:
+        if mode in {"failure", "survival", "cif", "module_conditional_survival"}:
             ret = ret.clamp(min=0.0, max=1.0)
         elif mode != "risk":
             ret = ret.clamp(min=0.0)
@@ -622,7 +622,7 @@ class BaseSurvivalModule(torch.nn.Module):
         -----
         The default calls survival and density separately. Override it when
         both share intermediate results, e.g. a density obtained from the
-        survival by finite differences or from the same latent evaluations.
+        survival by finite differences or from the same module-conditional evaluations.
         Per-sample times reach the override only if the class lists
         ``survival_and_density`` in ``per_sample_modes``.
         """
@@ -788,7 +788,7 @@ class BaseSurvivalModule(torch.nn.Module):
 
     # One-cause defaults of the cause-specific modes. With a single cause the
     # cumulative incidence is the failure function, the subdensity is the
-    # density, and the cause-specific and latent quantities coincide with the
+    # density, and the cause-specific and module-conditional quantities coincide with the
     # all-cause ones. Competing-risk modules override all four.
     def cif(self, params, times):
         r"""Return cumulative incidence functions F_k(t), one per cause.
@@ -841,8 +841,8 @@ class BaseSurvivalModule(torch.nn.Module):
         """
         return self.hazard(params, times).unsqueeze(-1)
 
-    def latent_survival(self, params, times):
-        r"""Return latent survival functions S_k(t), one per cause.
+    def module_conditional_survival(self, params, times):
+        r"""Return module-conditional survival functions S_k(t), one per cause.
 
         Parameters
         ----------
@@ -2809,12 +2809,12 @@ class MixtureSurvivalModule(BaseSurvivalModule):
 
 
 class CompetingRisksSurvivalModule(BaseSurvivalModule):
-    r"""Combine independent latent cause-specific distributions into competing risks.
+    r"""Combine independent cause modules into competing risks.
 
     Parameters
     ----------
-    latents : sequence of BaseSurvivalModule
-        At least two latent distributions in cause order: ``latents[k]``
+    cause_modules : sequence of BaseSurvivalModule
+        At least two cause modules in cause order: ``cause_modules[k]``
         models the event with integer code ``k + 1``.
     time_grid : torch.Tensor, shape (n_grid,)
         Finite, strictly increasing floating grid starting at zero, used to
@@ -2826,22 +2826,22 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
 
     Attributes
     ----------
-    latents : torch.nn.ModuleDict
-        Latent modules keyed by class name followed by the cause index.
+    cause_modules : torch.nn.ModuleDict
+        Cause modules keyed by class name followed by the cause index.
     time_grid : torch.Tensor
         Registered buffer holding the integration grid.
     n_causes : int
-        Number of competing causes, ``len(latents)``.
+        Number of competing causes, ``len(cause_modules)``.
 
     Raises
     ------
     ValueError
-        If fewer than two latents are supplied or the grid is invalid.
+        If fewer than two cause modules are supplied or the grid is invalid.
 
     Notes
     -----
     For cause k let :math:`S_k`, :math:`f_k`, :math:`h_k=f_k/S_k`, and
-    :math:`H_k=-\log S_k` be the latent survival, density, hazard, and
+    :math:`H_k=-\log S_k` be the module-conditional survival, density, hazard, and
     cumulative hazard: the distribution the event time of cause k would have
     if no other cause existed. The cumulative incidence functions solve
 
@@ -2855,18 +2855,18 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
 
         S(t)=1-\sum_k F_k(t)=\exp\Bigl(-\sum_k H_k(t)\Bigr)=\prod_k S_k(t),
 
-    which is the independent latent failure time model. Hence the following
+    which is the independent latent failure time model of the literature. Hence the following
     modes are exact and need no integration: ``survival`` :math:`=\prod_k S_k`,
     ``failure`` :math:`=1-S`, ``cs_hazard`` :math:`=h_k`, ``hazard``
     :math:`=\sum_k h_k`, ``cs_density`` :math:`=h_kS=f_k\prod_{j\neq k}S_j`,
     ``density`` :math:`=\sum_k f_k\prod_{j\neq k}S_j`, and
-    ``latent_survival`` :math:`=S_k`. Training with
-    :class:`survcraft.loss_modules.FullLikelihoodLoss` with ``target="latent"`` therefore
+    ``module_conditional_survival`` :math:`=S_k`. Training with
+    :class:`survcraft.loss_modules.FullLikelihoodLoss` with ``target="module_conditional"`` therefore
     never integrates.
 
     Only ``cif`` requires a quadrature. It is evaluated on the sorted union of
     ``time_grid`` and the requested times, :math:`0=u_0<\dots<u_L`, assuming
-    the latent hazards are constant within each interval. With
+    the module-conditional hazards are constant within each interval. With
     :math:`\Delta H_{k,m}=H_k(u_{m+1})-H_k(u_m)` and
     :math:`\Delta H_m=\sum_k\Delta H_{k,m}`, each step integrates the ODE
     exactly under that assumption:
@@ -2878,19 +2878,19 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
 
     The increments of all causes sum to :math:`S(u_m)-S(u_{m+1})`, so
     :math:`\sum_kF_k=1-S` holds up to rounding at every node and each
-    :math:`F_k` is non-decreasing. The step is exact when the latent hazards
+    :math:`F_k` is non-decreasing. The step is exact when the module-conditional hazards
     are proportional within each interval (for instance piecewise-constant
     hazards with breaks on the grid, or a single cause); otherwise the error
-    shrinks with the grid spacing. Only latent survival values are used, so
-    densities that are singular at zero do not affect the integral. Latent
-    distributions are assumed to satisfy :math:`S_k(0)=1`.
+    shrinks with the grid spacing. Only module-conditional survival values are used, so
+    densities that are singular at zero do not affect the integral. Cause modules
+    are assumed to satisfy :math:`S_k(0)=1`.
 
-    Latent distributions are identifiable from competing-risks data only
+    Module-conditional distributions are identifiable from competing-risks data only
     through the independence assumption built into this model.
 
-    Raw parameters are the raw parameters of each latent concatenated in
+    Raw parameters are the raw parameters of each cause module concatenated in
     cause order, with keys ``ClassName_#k``; the groups stay raw until each
-    latent preprocesses them. Latents are evaluated through their own
+    cause module preprocesses them. Cause modules are evaluated through their own
     ``forward``, so their outputs are clamped to valid ranges. Expected time,
     median time, and risk are unimplemented.
 
@@ -2898,19 +2898,19 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "competing_risks"
-    # latent modes and their products route per-sample times to the latents;
+    # module-conditional modes and their products route per-sample times to the cause modules;
     # cif integrates on a grid and uses the shared-vector fallback
     per_sample_modes = TIME_MODES - {"cif"}
 
-    def __init__(self, latents, time_grid, *args, **kwargs):
-        r"""Initialize latent modules, parameter groups, and the integration grid.
+    def __init__(self, cause_modules, time_grid, *args, **kwargs):
+        r"""Initialize cause modules, parameter groups, and the integration grid.
 
         See Also
         --------
         CompetingRisksSurvivalModule : Constructor parameters and formulas.
         """
-        if len(latents) < 2:
-            raise ValueError("latents must contain at least two survival modules")
+        if len(cause_modules) < 2:
+            raise ValueError("cause_modules must contain at least two survival modules")
         if (
             time_grid.ndim != 1 or time_grid.numel() < 2 or time_grid[0] != 0
             or not torch.isfinite(time_grid).all()
@@ -2918,41 +2918,41 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         ):
             raise ValueError("time_grid must be a finite, strictly increasing vector starting at zero with at least two points")
 
-        latent_names = [
-            latent.__class__.__name__ + f"_#{k}" for k, latent in enumerate(latents)
+        module_names = [
+            cause_module.__class__.__name__ + f"_#{k}" for k, cause_module in enumerate(cause_modules)
         ]
-        # each latent consumes its own block of raw parameters, kept raw here
+        # each cause module consumes its own block of raw parameters, kept raw here
         super().__init__(
             [
-                FreeParameter(name, n=latent.get_param_number())
-                for name, latent in zip(latent_names, latents)
+                FreeParameter(name, n=cause_module.get_param_number())
+                for name, cause_module in zip(module_names, cause_modules)
             ],
             *args,
             **kwargs,
         )
-        self.latents = torch.nn.ModuleDict(zip(latent_names, latents))
-        self.n_causes = len(latents)
+        self.cause_modules = torch.nn.ModuleDict(zip(module_names, cause_modules))
+        self.n_causes = len(cause_modules)
         self.register_buffer("time_grid", time_grid)  # shared integration grid
 
-    def _stack_latents(self, mode, params, times):
-        r"""Evaluate one mode for every latent, stacking causes on the last axis.
+    def _stack_module_conditionals(self, mode, params, times):
+        r"""Evaluate one mode for every cause module, stacking causes on the last axis.
 
         Parameters
         ----------
         mode : str
-            Single-risk mode understood by every latent.
+            Single-risk mode understood by every cause module.
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared evaluation times.
 
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times, n_causes)
-            Latent predictions in cause order.
+            Module-conditional predictions in cause order.
         """
         return torch.stack(
-            [latent(mode, params[name], times) for name, latent in self.latents.items()],
+            [cause_module(mode, params[name], times) for name, cause_module in self.cause_modules.items()],
             dim=-1,
         )
 
@@ -2965,7 +2965,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         ----------
         x : torch.Tensor, shape (..., n_causes)
             Factors to multiply.
-            x is meant to be the latent survival functions S_k(t) for each cause k.
+            x is meant to be the module-conditional survival functions S_k(t) for each cause k.
 
         Returns
         -------
@@ -2985,39 +2985,39 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         suffix = torch.cumprod(torch.cat([ones, x.flip(-1)[..., :-1]], dim=-1), dim=-1).flip(-1)
         return prefix * suffix
 
-    def latent_survival(self, params, times):
-        r"""Return the latent survival functions S_k(t).
+    def module_conditional_survival(self, params, times):
+        r"""Return the module-conditional survival functions S_k(t).
 
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device.
 
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times, n_causes)
-            Survival of each latent distribution.
+            Survival of each cause module.
         """
-        return self._stack_latents("survival", params, times)
+        return self._stack_module_conditionals("survival", params, times)
 
     def cs_hazard(self, params, times):
-        r"""Return the cause-specific hazards, equal to the latent hazards h_k(t).
+        r"""Return the cause-specific hazards, equal to the module-conditional hazards h_k(t).
 
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device.
 
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times, n_causes)
-            Hazard of each latent distribution.
+            Hazard of each cause module.
         """
-        return self._stack_latents("hazard", params, times)
+        return self._stack_module_conditionals("hazard", params, times)
 
     def cs_density(self, params, times):
         r"""Return the subdensities f_k(t) prod_{j != k} S_j(t) = h_k(t) S(t).
@@ -3025,7 +3025,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device.
 
@@ -3035,17 +3035,17 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
             Density of observing cause k first at each time.
         """
         # the product form avoids dividing by a possibly vanishing S_k
-        latent_survival = self._stack_latents("survival", params, times)
-        latent_density = self._stack_latents("density", params, times)
-        return latent_density * self._prod_others(latent_survival)
+        module_conditional_survival = self._stack_module_conditionals("survival", params, times)
+        module_conditional_density = self._stack_module_conditionals("density", params, times)
+        return module_conditional_density * self._prod_others(module_conditional_survival)
 
     def survival_and_density(self, params, times):
-        r"""Return all-cause survival and density sharing latent evaluations.
+        r"""Return all-cause survival and density sharing module-conditional evaluations.
 
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,) or (n_samples, m)
             Shared or per-sample nonnegative evaluation times on the module
             device.
@@ -3053,13 +3053,13 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         Returns
         -------
         tuple of torch.Tensor, each shape (n_samples, n_times) or (n_samples, m)
-            ``prod_k S_k`` and ``sum_k f_k prod_{j != k} S_j``; the latent
+            ``prod_k S_k`` and ``sum_k f_k prod_{j != k} S_j``; the module-conditional
             survivals are evaluated once and used by both.
         """
-        latent_survival = self._stack_latents("survival", params, times)
-        latent_density = self._stack_latents("density", params, times)
-        survival = latent_survival.prod(dim=-1)
-        density = (latent_density * self._prod_others(latent_survival)).sum(dim=-1)
+        module_conditional_survival = self._stack_module_conditionals("survival", params, times)
+        module_conditional_density = self._stack_module_conditionals("density", params, times)
+        survival = module_conditional_survival.prod(dim=-1)
+        density = (module_conditional_density * self._prod_others(module_conditional_survival)).sum(dim=-1)
         return survival, density
 
     def survival(self, params, times):
@@ -3068,7 +3068,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device.
 
@@ -3077,7 +3077,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         torch.Tensor, shape (n_samples, n_times)
             Probability that no event of any cause occurred by each time.
         """
-        return self._stack_latents("survival", params, times).prod(dim=-1)
+        return self._stack_module_conditionals("survival", params, times).prod(dim=-1)
 
     def density(self, params, times):
         r"""Return the all-cause density, the sum of the subdensities.
@@ -3085,7 +3085,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device.
 
@@ -3097,12 +3097,12 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         return self.cs_density(params, times).sum(dim=-1)
 
     def hazard(self, params, times):
-        r"""Return the all-cause hazard, the sum of the latent hazards.
+        r"""Return the all-cause hazard, the sum of the module-conditional hazards.
 
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device.
 
@@ -3119,7 +3119,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         Parameters
         ----------
         params : dict of str to torch.Tensor
-            Raw parameter group of each latent.
+            Raw parameter group of each cause module.
         times : torch.Tensor, shape (n_times,)
             Shared nonnegative evaluation times on the module device; they need
             not be sorted or unique.
@@ -3142,10 +3142,10 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         )
         times_idx = inverse[len(self.time_grid):]
 
-        # Latent cumulative hazards H_k = -log S_k at the nodes, (n, L, K).
-        # The floor keeps the log finite if a latent survival underflows to zero.
-        latent_survival = self._stack_latents("survival", params, nodes)
-        cum_hazard = -torch.log(latent_survival.clamp_min(torch.finfo(latent_survival.dtype).tiny))
+        # Module-conditional cumulative hazards H_k = -log S_k at the nodes, (n, L, K).
+        # The floor keeps the log finite if a module-conditional survival underflows to zero.
+        module_conditional_survival = self._stack_module_conditionals("survival", params, nodes)
+        cum_hazard = -torch.log(module_conditional_survival.clamp_min(torch.finfo(module_conditional_survival.dtype).tiny))
 
         # Hazard mass of each cause on each interval [u_m, u_{m+1}], (n, L-1, K),
         # floored at zero against rounding, and its total over causes.

@@ -693,12 +693,12 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
 
 @dataclass
 class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
-    r"""Build a competing-risks model from independent latent cause distributions.
+    r"""Build a competing-risks model from independent cause modules.
 
     Parameters
     ----------
-    latents : sequence of BaseSurvivalAdapter, optional
-        At least two latent factories in cause order: ``latents[k]`` models
+    cause_modules : sequence of BaseSurvivalAdapter, optional
+        At least two cause-module factories in cause order: ``cause_modules[k]`` models
         event code ``k + 1``. Defaults to two WeibullSurvivalAdapter instances.
     time_grid : int or array-like, default=100
         Grid used to integrate the cumulative incidence functions. An integer
@@ -710,17 +710,17 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     Raises
     ------
     ValueError
-        If fewer than two latents are supplied, an event code exceeds the
-        number of latents, or a valid grid cannot be built.
+        If fewer than two cause modules are supplied, an event code exceeds the
+        number of cause modules, or a valid grid cannot be built.
 
     Notes
     -----
     Uses :class:`BaseSurvivalAdapter` with ``competing_events = True``:
     outcomes are integer cause codes (0 = censored, k >= 1 = cause k), and a
-    boolean indicator is read as codes 0/1. Each latent is constructed with
-    the boolean indicator ``event == k + 1``, so outcome-dependent latents
+    boolean indicator is read as codes 0/1. Each cause module is constructed with
+    the boolean indicator ``event == k + 1``, so outcome-dependent cause modules
     such as StepExpSurvivalAdapter use the event times of their own cause,
-    with censoring and the other causes treated as censored. Such latents
+    with censoring and the other causes treated as censored. Such cause modules
     fail to build if their cause has no observed events.
 
     The integration grid only affects the ``cif`` mode, which is not used by
@@ -729,7 +729,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     See :class:`survcraft.survival_modules.CompetingRisksSurvivalModule` for
     formulas and raw parameter ordering.
     """
-    latents: Sequence[BaseSurvivalAdapter] = field(
+    cause_modules: Sequence[BaseSurvivalAdapter] = field(
         default_factory=lambda: [WeibullSurvivalAdapter() for _ in range(2)]
     )
     time_grid: Union[int, ArrayLike] = 100
@@ -737,40 +737,40 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     competing_events: ClassVar[bool] = True
 
     @staticmethod
-    def preprocess_latents(
-        latents: Sequence[BaseSurvivalAdapter],
+    def preprocess_cause_modules(
+        cause_modules: Sequence[BaseSurvivalAdapter],
         event: Optional[numpy.ndarray],
         time: Optional[numpy.ndarray],
     ) -> list[survival_modules.BaseSurvivalModule]:
-        r"""Construct each latent module from the outcomes of its own cause.
+        r"""Construct each cause module from the outcomes of its own cause.
 
         Parameters
         ----------
-        latents : sequence of BaseSurvivalAdapter
-            At least two latent factories in cause order.
+        cause_modules : sequence of BaseSurvivalAdapter
+            At least two cause-module factories in cause order.
         event : numpy.ndarray of bool or int, or None
-            Validated cause codes; latent k receives ``event == k + 1``.
+            Validated cause codes; module k receives ``event == k + 1``.
         time : numpy.ndarray or None
-            Matching observed times, shared by all latents.
+            Matching observed times, shared by all cause modules.
 
         Returns
         -------
         list of survcraft.survival_modules.BaseSurvivalModule
-            Fresh latent modules in cause order.
+            Fresh cause modules in cause order.
 
         Raises
         ------
         ValueError
-            If fewer than two latents are supplied, an event code exceeds the
-            number of latents, or a latent fails to build.
+            If fewer than two cause modules are supplied, an event code exceeds the
+            number of cause modules, or a cause module fails to build.
         """
-        if len(latents) < 2:
-            raise ValueError("latents must be a sequence of at least two survival adapter instances")
-        if event is not None and event.max(initial=0) > len(latents):
-            raise ValueError(f"event codes go up to {event.max()} but only {len(latents)} latents are defined")
+        if len(cause_modules) < 2:
+            raise ValueError("cause_modules must be a sequence of at least two survival adapter instances")
+        if event is not None and event.max(initial=0) > len(cause_modules):
+            raise ValueError(f"event codes go up to {event.max()} but only {len(cause_modules)} cause modules are defined")
         return [
-            latent.get_module(None if event is None else event == k + 1, time)
-            for k, latent in enumerate(latents)
+            cause_module.get_module(None if event is None else event == k + 1, time)
+            for k, cause_module in enumerate(cause_modules)
         ]
 
     @staticmethod
@@ -815,7 +815,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
     module_class = survival_modules.CompetingRisksSurvivalModule
     param_funcs = {
-        "latents": preprocess_latents,
+        "cause_modules": preprocess_cause_modules,
         "time_grid": preprocess_time_grid,
     }
 
@@ -1529,7 +1529,7 @@ class SurvivalPredictor(SurvivalEstimator):
         and a dict of test loss values (Python floats) keyed by
         :meth:`survcraft.loss_modules.BaseSurvivalLoss.history_key`: the class
         name, followed by the non-default objective arguments if any (e.g.
-        ``"BrierLoss(target='latent')"``). Reset when the model is rebuilt;
+        ``"BrierLoss(target='module_conditional')"``). Reset when the model is rebuilt;
         populated only when history=True.
 
     Notes
@@ -1891,7 +1891,7 @@ class SurvivalPredictor(SurvivalEstimator):
                 if isinstance(lf, Module):
                     lf.to(self._get_device())
             # History keys describe each objective, including its non-default
-            # arguments (e.g. "BrierLoss(target='latent')"), so that losses of
+            # arguments (e.g. "BrierLoss(target='module_conditional')"), so that losses of
             # the same class with different targets do not overwrite each other.
             # Custom callables without history_key fall back to their class name.
             test_loss_keys = [

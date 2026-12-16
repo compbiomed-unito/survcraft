@@ -40,7 +40,7 @@ def plot_outputs(model, X, y=None, max_time=None):
     ----------
     model : SurvivalEstimator
         Initialized estimator; models with several causes must support the
-        ``latent_survival``, ``cif``, ``cs_density``, and ``cs_hazard`` modes.
+        ``module_conditional_survival``, ``cif``, ``cs_density``, and ``cs_hazard`` modes.
     X : numpy.ndarray, shape (n_samples, n_features)
         Features of the samples.
     y : structured array or numpy.ndarray of shape (n_samples, 2), optional
@@ -57,7 +57,7 @@ def plot_outputs(model, X, y=None, max_time=None):
     Notes
     -----
     A single-cause model gets one row with :math:`F(t)`, :math:`f(t)`, and
-    :math:`h(t)`. With K > 1 causes, the block of cause k has the latent
+    :math:`h(t)`. With K > 1 causes, the block of cause k has the module-conditional
     :math:`1 - S_k(t)`, :math:`f_k(t) = h_k(t) S_k(t)`, and :math:`h_k(t)` in
     its first row, and in its second row the quantities adjusted for the
     competing causes: the CIF :math:`F_k(t)`, the subdensity
@@ -94,15 +94,15 @@ def plot_outputs(model, X, y=None, max_time=None):
                   ("Density $f(t)$", model.predict("density", X, time_grid)),
                   ("Hazard $h(t)$", tail("hazard"))]]]
     else:
-        latent_failure = 1.0 - model.predict("latent_survival", X, time_grid)
+        module_conditional_failure = 1.0 - model.predict("module_conditional_survival", X, time_grid)
         hazard = tail("cs_hazard")
-        latent_density = hazard * (1.0 - latent_failure)
+        module_conditional_density = hazard * (1.0 - module_conditional_failure)
         cs_density = model.predict("cs_density", X, time_grid)
         with np.errstate(divide="ignore", invalid="ignore"):
             sub_hazard = cs_density / (1.0 - cif)
-        rows = [[[(f"Latent failure $1 - S_{k + 1}(t)$", latent_failure[..., k]),
-                  (f"Latent density $f_{k + 1}(t)$", latent_density[..., k]),
-                  (f"Latent hazard $h_{k + 1}(t)$", hazard[..., k])],
+        rows = [[[(f"Module-conditional failure $1 - S_{k + 1}(t)$", module_conditional_failure[..., k]),
+                  (f"Module-conditional density $f_{k + 1}(t)$", module_conditional_density[..., k]),
+                  (f"Module-conditional hazard $h_{k + 1}(t)$", hazard[..., k])],
                  [(f"CIF $F_{k + 1}(t)$", cif[..., k]),
                   (f"Subdensity of cause {k + 1}", cs_density[..., k]),
                   (f"Subdistribution hazard of cause {k + 1}", sub_hazard[..., k])]]
