@@ -26,7 +26,7 @@ MODULE_DEFAULTS = {
         "baselines": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
     },
     sm.CompetingRisksSurvivalModule: {
-        "latents": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
+        "cause_modules": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
         "time_grid": STEP_EXP_BREAKS,
     },
 }
@@ -146,3 +146,67 @@ def test_larger_risk_predicts_earlier_events(module_cls):
     torch.testing.assert_close(survival, torch.exp(-rates[:, None] * VECTOR_TIMES))
     assert torch.all(survival[1:] < survival[:-1])
     assert torch.all(risk[1:] > risk[:-1])
+
+
+PER_SAMPLE_TIMES = torch.tensor([[0.3, 1.2], [0.7, 0.1], [1.9, 0.5], [0.05, 2.5]], dtype=torch.float64)
+
+
+@pytest.mark.parametrize("module_cls", MANUAL_MODULE_CLASSES, ids=module_id)
+@pytest.mark.parametrize("mode", sorted(sm.TIME_MODES))
+def test_per_sample_times_match_shared_time_matrix(module_cls, mode):
+    # Row i of per-sample times evaluates sample i only: it must equal the
+    # (sample i, own times) entries of the shared-vector matrix, whether the
+    # module serves the mode natively (per_sample_modes) or by the fallback.
+    module = build_module(module_cls).double()
+    n, m = PER_SAMPLE_TIMES.shape
+    torch.manual_seed(0)
+    raw = torch.randn(n, module.get_param_number(), dtype=torch.float64) * 0.5
+    shared = module(mode, raw, PER_SAMPLE_TIMES.reshape(-1))
+    actual = module(mode, raw, PER_SAMPLE_TIMES)
+    # "survival_and_density" returns a pair: compare each element
+    if mode == "survival_and_density":
+        assert isinstance(actual, tuple) and len(actual) == len(sm.JOINT_OUTPUTS)
+    else:
+        shared, actual = (shared,), (actual,)
+    for s, a in zip(shared, actual):
+        expected = torch.diagonal(s.reshape(n, n, m, *s.shape[2:]), dim1=0, dim2=1).movedim(-1, 0)
+        assert a.shape == (n, m) + ((module.n_causes,) if mode in module.cause_modes else ())
+        torch.testing.assert_close(a, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("module_cls", MANUAL_MODULE_CLASSES, ids=module_id)
+def test_survival_and_density_matches_separate_modes(module_cls):
+    # the joint mode returns the same values and shapes as the two separate
+    # modes, for shared, scalar and per-sample times
+    module = build_module(module_cls).double()
+    n, m = PER_SAMPLE_TIMES.shape
+    torch.manual_seed(1)
+    raw = torch.randn(n, module.get_param_number(), dtype=torch.float64) * 0.5
+    for times in (PER_SAMPLE_TIMES.reshape(-1), PER_SAMPLE_TIMES, torch.tensor(0.8, dtype=torch.float64)):
+        survival, density = module("survival_and_density", raw, times)
+        torch.testing.assert_close(survival, module("survival", raw, times), equal_nan=True)
+        torch.testing.assert_close(density, module("density", raw, times), equal_nan=True)
+
+
+def test_per_sample_modes_receive_the_time_matrix(monkeypatch):
+    # native modes must not build the (n, n m) matrix; others must use the fallback
+    seen = []
+    original = sm.WeibullSurvivalModule.survival
+    monkeypatch.setattr(sm.WeibullSurvivalModule, "survival",
+                        lambda self, p, t: seen.append(tuple(t.shape)) or original(self, p, t))
+    raw = torch.zeros(3, 2)
+    sm.WeibullSurvivalModule()("survival", raw, torch.ones(3, 2))
+    assert seen == [(3, 2)]
+
+    seen.clear()
+    original_step = sm.StepExpSurvivalModule.failure
+    monkeypatch.setattr(sm.StepExpSurvivalModule, "failure",
+                        lambda self, p, t: seen.append(tuple(t.shape)) or original_step(self, p, t))
+    module = sm.StepExpSurvivalModule(breaks=STEP_EXP_BREAKS)
+    module("failure", torch.zeros(3, module.get_param_number()), torch.ones(3, 2))
+    assert seen == [(6,)]  # shared vector of all 3 * 2 times
+
+
+def test_per_sample_times_need_one_row_per_sample():
+    with pytest.raises(ValueError, match="one row per sample"):
+        sm.WeibullSurvivalModule()("survival", torch.zeros(3, 2), torch.ones(4, 1))

@@ -87,7 +87,8 @@ def build_discovered_loss(loss_cls):
             [lm.BrierLoss(), lm.PartialLikelihoodLoss()],
             torch.tensor([1.0, 0.1]),
         )
-    if issubclass(loss_cls, lm.ClassificationBatchTimesLoss):
+    # BrierLoss fixes its grid options (all unique event times)
+    if issubclass(loss_cls, lm.ClassificationBatchTimesLoss) and loss_cls is not lm.BrierLoss:
         return loss_cls(max_times=3, unique_times=True)
     return loss_cls()
 

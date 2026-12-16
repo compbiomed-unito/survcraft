@@ -29,15 +29,15 @@ def test_partial_likelihood_implementations(whas500_data):
     event = torch.tensor(whas500_data["y_test"]["event"].copy(), dtype=torch.bool)
     time = torch.tensor(whas500_data["y_test"]["time"].copy(), dtype=torch.float32)
 
-    slow = lm.partial_likelihood_iter(predictor.model_, x, event, time)
-    vec = lm.partial_likelihood_vec(
+    slow = lm.compute_partial_likelihood_iter(predictor.model_, x, event, time)
+    vec = lm.compute_partial_likelihood_vec(
         predictor.model_,
         x,
         event,
         time,
         epsilon=torch.tensor(1e-12),
     )
-    vec_safe = lm.partial_likelihood_vec_safe(
+    vec_safe = lm.compute_partial_likelihood_vec_safe(
         predictor.model_,
         x,
         event,

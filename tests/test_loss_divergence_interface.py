@@ -8,13 +8,11 @@ from survcraft import adapters as ad, loss_modules as lm, survival_modules as sm
 @pytest.mark.parametrize("policy", ad.check_divergence_values)
 @pytest.mark.parametrize("loss", [
     lm.FullLikelihoodLoss(), lm.FullLikelihoodLoss(gpu_mode=True),
-    lm.FullLikelihoodLoss(gpu_mode=None), lm.BrierLoss(), lm.SquaredLoss(),
+    lm.FullLikelihoodLoss(target="module_conditional"), lm.BrierLoss(), lm.SquaredLoss(),
     lm.PartialLikelihoodLoss(), lm.BrierBatchTimesLoss(), lm.BCEBatchTimesLoss(),
     lm.BrierLoss() + lm.SquaredLoss(),
 ])
 def test_loss_forwards_per_call_policy(loss, policy):
-    if policy == "skip" and isinstance(loss, lm.FullLikelihoodLoss) and loss.gpu is None:
-        pytest.skip("Reference likelihood does not implement skipping")
     calls = []
     model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
 
@@ -28,7 +26,7 @@ def test_loss_forwards_per_call_policy(loss, policy):
     assert value.isfinite()
     value.backward()
     assert x.grad.isfinite().all()
-    assert calls and set(calls) == {"no" if policy == "skip" else policy}
+    assert calls and set(calls) == {policy}
     assert not hasattr(model, "check_divergence")
 
 

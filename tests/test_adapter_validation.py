@@ -272,3 +272,14 @@ def test_predictor_rejects_simulation_only_adapters(options, path, entry_point):
     assert path in str(error.value)
     if entry_point != "warm_start":
         assert not hasattr(predictor, "model_")
+
+
+def test_divergence_report_with_per_sample_times():
+    import torch
+    from survcraft import adapters as ad, survival_modules as sm
+    model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
+    times = torch.tensor([[0.5, 0.7], [1.5, 1.7], [2.5, 2.7]])
+    preds = torch.ones(3, 2, 2)  # per-sample times with a cause axis
+    preds[1, 0, 1] = float("nan")
+    with pytest.raises(ValueError, match=r"for 1 samples at 1 times \(1.5\)"):
+        model._check_tensor(preds, "cs_hazard", times=times, check_divergence="raise")

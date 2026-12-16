@@ -131,13 +131,12 @@ class BatchLoss:
     ],
 )
 @pytest.mark.parametrize("bulk_batching", [False, True])
-@pytest.mark.parametrize("policy", ["warn", "skip"])
-def test_skipped_batches_report_the_actual_reasons(events, nonfinite_samples, expected, failed, bulk_batching, policy):
+def test_skipped_batches_report_the_actual_reasons(events, nonfinite_samples, expected, failed, bulk_batching):
     X = np.arange(len(events), dtype=np.float32).reshape(-1, 1)
     loss = BatchLoss(nonfinite_samples)
     predictor = ad.SurvivalPredictor(loss=loss, epochs=1, batch_size=1,
                                      device="cpu", verbose=0, history=True,
-                                     bulk_batching=bulk_batching, check_divergence=policy,
+                                     bulk_batching=bulk_batching, check_divergence="warn",
                                      skip_event_free_batches=True)
 
     with warnings.catch_warnings(record=True) as caught:
@@ -155,8 +154,7 @@ def test_skipped_batches_report_the_actual_reasons(events, nonfinite_samples, ex
 
     summaries = [str(w.message) for w in caught if "Skipped training batches" in str(w.message)]
     assert len(summaries) == 1
-    expected_individual_warnings = len(nonfinite_samples) if policy == "warn" else 0
-    assert len(caught) == 1 + expected_individual_warnings
+    assert len(caught) == 1 + len(nonfinite_samples)
     for reason in expected:
         assert reason in message
         assert reason in summaries[0]

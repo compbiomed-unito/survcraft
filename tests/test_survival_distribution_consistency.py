@@ -24,7 +24,7 @@ MODULE_DEFAULTS = {
         "baselines": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
     },
     sm.CompetingRisksSurvivalModule: {
-        "latents": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
+        "cause_modules": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
         "time_grid": STEP_EXP_BREAKS,
     },
     sm.FractalNoiseSurvivalModule: {
