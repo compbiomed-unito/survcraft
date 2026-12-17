@@ -127,6 +127,8 @@ def test_predictor_fit_and_predict_with_all_discovered_trainable_modules(
     predictor.fit(X, y)
 
     pred = predictor.predict("failure", X[:8], times[:4])
-    assert pred.shape == (8, 4)
+    n_causes = predictor.model_.survival_module.n_causes
+    # competing-risks models return one cumulative incidence function per cause
+    assert pred.shape == ((8, 4) if n_causes == 1 else (8, 4, n_causes))
     assert np.isfinite(pred).all()
     assert ((pred >= 0.0) & (pred <= 1.0)).all()

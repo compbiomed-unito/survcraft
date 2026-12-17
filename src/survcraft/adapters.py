@@ -700,12 +700,14 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     cause_modules : sequence of BaseSurvivalAdapter, optional
         At least two cause-module factories in cause order: ``cause_modules[k]`` models
         event code ``k + 1``. Defaults to two WeibullSurvivalAdapter instances.
-    time_grid : int or array-like, default=100
+    time_grid : int, array-like or None, default=100
         Grid used to integrate the cumulative incidence functions. An integer
         ``n`` requests the quantiles ``linspace(0, 1, n)`` of all observed
         times (events of every cause and censoring), with zero added and
-        duplicates removed; without outcomes the grid is ``linspace(0, 1, n)``.
-        An array is used as an explicit zero-based, strictly increasing grid.
+        duplicates removed. An array is used as an explicit zero-based,
+        strictly increasing grid. None, or an integer without outcomes, lets
+        the module build an equally spaced grid up to the requested times at
+        each call.
 
     Raises
     ------
@@ -723,8 +725,8 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     with censoring and the other causes treated as censored. Such cause modules
     fail to build if their cause has no observed events.
 
-    The integration grid only affects the ``cif`` mode, which is not used by
-    the likelihood loss. Requested times outside the grid are still handled,
+    The integration grid only affects the ``failure`` mode (the cumulative
+    incidence functions), which is not used by the likelihood loss. Requested times outside the grid are still handled,
     since they are added to the integration nodes, but with coarser steps.
     See :class:`survcraft.survival_modules.CompetingRisksSurvivalModule` for
     formulas and raw parameter ordering.
@@ -732,7 +734,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     cause_modules: Sequence[BaseSurvivalAdapter] = field(
         default_factory=lambda: [WeibullSurvivalAdapter() for _ in range(2)]
     )
-    time_grid: Union[int, ArrayLike] = 100
+    time_grid: Union[int, ArrayLike, None] = 100
 
     competing_events: ClassVar[bool] = True
 
@@ -775,15 +777,15 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
     @staticmethod
     def preprocess_time_grid(
-        time_grid: Union[int, ArrayLike],
+        time_grid: Union[int, ArrayLike, None],
         event: Optional[numpy.ndarray],
         time: Optional[numpy.ndarray],
-    ) -> Tensor:
+    ) -> Optional[Tensor]:
         r"""Convert an explicit grid or observed-time quantiles to a float32 grid.
 
         Parameters
         ----------
-        time_grid : int or array-like
+        time_grid : int, array-like or None
             Grid specification described in :class:`CompetingRisksSurvivalAdapter`.
         event : numpy.ndarray or None
             Validated cause codes; unused, since every observed time counts.
@@ -792,23 +794,25 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
         Returns
         -------
-        torch.Tensor, shape (n_grid,)
-            Zero-based, finite, strictly increasing grid on the CPU.
+        torch.Tensor, shape (n_grid,), or None
+            Zero-based, finite, strictly increasing grid on the CPU, or None
+            for the per-call grid of the module.
 
         Raises
         ------
         ValueError
             If the specification is invalid or yields fewer than two points.
         """
+        if time_grid is None:
+            return None
         if isinstance(time_grid, (int, numpy.integer)):
             if time_grid < 2:
                 raise ValueError("time_grid count must be at least two")
+            if time is None:
+                return None  # no data scale: the module adapts the grid to each call
+            # quantiles concentrate nodes where data are; zero is the integration origin
             quantiles = numpy.linspace(0.0, 1.0, time_grid)
-            if time is not None:
-                # quantiles concentrate nodes where data are; zero is the integration origin
-                grid = numpy.unique(numpy.concatenate([[0.0], numpy.quantile(time, quantiles)]))
-            else:
-                grid = quantiles
+            grid = numpy.unique(numpy.concatenate([[0.0], numpy.quantile(time, quantiles)]))
         else:
             grid = time_grid
         return torch.tensor(_validate_time_grid(grid, name="time_grid"))
@@ -961,8 +965,10 @@ class TorchModel(torch.nn.Module):
                         bad_sample_num = pair_fail.any(dim=1).sum()
                         bad_times = times[pair_fail].unique()
                     else:
-                        bad_sample_num = (x_fail.any(dim=1)).sum()
-                        bad_times = times[x_fail.any(dim=0)]
+                        # reduce any cause axis to the failing (sample, time) pairs
+                        pair_fail = x_fail.reshape(x_fail.shape[0], len(times), -1).any(dim=-1)
+                        bad_sample_num = pair_fail.any(dim=1).sum()
+                        bad_times = times[pair_fail.any(dim=0)]
                     bad_time_head = ', '.join(map(str, bad_times[:5].tolist()))
                     if len(bad_times) > 5: bad_time_head += '...'
                     desc += f", for {bad_sample_num} samples at {len(bad_times)} times ({bad_time_head})"
@@ -1021,7 +1027,7 @@ class TorchModel(torch.nn.Module):
                 for name, values in preds.items():
                     self._check_tensor(values, name=f"params[{name}]", context={"raw_params": params}, check_divergence=check_divergence)
             elif mode == "survival_and_density":
-                # a (survival, density) pair: check each element
+                # a (survival, density, hazard) triple: check each element
                 for name, values in zip(survival_modules.JOINT_OUTPUTS, preds):
                     self._check_tensor(values, name=f"{mode}[{name}]", times=times, context={"raw_params": params}, check_divergence=check_divergence)
             else:
@@ -1371,7 +1377,7 @@ class SurvivalEstimator(BaseEstimator):
 
         Parameters
         ----------
-        mode : {'failure', 'survival', 'density', 'hazard', 'expected_time', 'median_time', 'risk', 'params'}
+        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'expected_time', 'median_time', 'risk', 'params'}
             Distribution quantity to evaluate; see :class:`SurvivalEstimator`.
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following the shared estimator contract.
@@ -1381,10 +1387,15 @@ class SurvivalEstimator(BaseEstimator):
 
         Returns
         -------
-        numpy.ndarray or dict of str to numpy.ndarray
+        numpy.ndarray, tuple or dict of str to numpy.ndarray
             A matrix ``(n_samples, n_times)`` for a time vector, a vector
             ``(n_samples,)`` for a scalar time or summary, or named parameter
-            arrays ``(n_samples, group_width)`` for ``params``.
+            arrays ``(n_samples, group_width)`` for ``params``. For models with
+            K > 1 causes, ``failure`` (the cumulative incidence functions),
+            ``density`` (subdensities) and ``hazard`` (cause-specific hazards)
+            have a trailing axis of length K, while ``survival`` is the
+            all-cause survival. ``survival_and_density`` returns the tuple
+            (survival, density, hazard).
 
         Raises
         ------
@@ -1416,8 +1427,15 @@ class SurvivalEstimator(BaseEstimator):
                 )
         if mode == 'params':
             return {k: p.detach().cpu().numpy() for k, p in result.items()}
-        else:
-            return result.detach().cpu().numpy()
+        # single-risk models: drop the unit cause axis of the cause modes
+        squeeze = getattr(self.model_.survival_module, "n_causes", 1) == 1
+        def to_numpy(name, r):
+            if squeeze and name in survival_modules.CAUSE_MODES:
+                r = r.squeeze(-1)
+            return r.detach().cpu().numpy()
+        if mode == "survival_and_density":
+            return tuple(to_numpy(name, r) for name, r in zip(survival_modules.JOINT_OUTPUTS, result))
+        return to_numpy(mode, result)
 
     def plot(self, X: numpy.ndarray, max_time: Optional[float] = None) -> None:
         r"""Create plots of failure, survival, density, and hazard.
@@ -1529,7 +1547,7 @@ class SurvivalPredictor(SurvivalEstimator):
         and a dict of test loss values (Python floats) keyed by
         :meth:`survcraft.loss_modules.BaseSurvivalLoss.history_key`: the class
         name, followed by the non-default objective arguments if any (e.g.
-        ``"BrierLoss(target='module_conditional')"``). Reset when the model is rebuilt;
+        ``"FullLikelihoodLoss(censoring_alpha=0.5)"``). Reset when the model is rebuilt;
         populated only when history=True.
 
     Notes
@@ -1689,7 +1707,7 @@ class SurvivalPredictor(SurvivalEstimator):
         -----
         Runs on the host arrays before training, so that losses never need a
         device-to-host readback to validate codes. With one cause every event
-        is an event of that cause, for any loss target, so integer codes are
+        is an event of that cause, for any loss, so integer codes are
         collapsed here: the losses then never receive a code larger than the
         number of causes. The rule depends only on the model, not on the loss,
         which may be a combination or a custom callable.
@@ -1891,8 +1909,8 @@ class SurvivalPredictor(SurvivalEstimator):
                 if isinstance(lf, Module):
                     lf.to(self._get_device())
             # History keys describe each objective, including its non-default
-            # arguments (e.g. "BrierLoss(target='module_conditional')"), so that losses of
-            # the same class with different targets do not overwrite each other.
+            # arguments (e.g. "FullLikelihoodLoss(censoring_alpha=0.5)"), so that losses of
+            # the same class with different arguments do not overwrite each other.
             # Custom callables without history_key fall back to their class name.
             test_loss_keys = [
                 lf.history_key() if hasattr(lf, "history_key") else lf.__class__.__name__
@@ -2139,7 +2157,7 @@ class SurvivalSimulator(SurvivalEstimator):
 
         Parameters
         ----------
-        mode : {'failure', 'survival', 'density', 'hazard', 'expected_time', 'median_time', 'risk', 'params'}
+        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'expected_time', 'median_time', 'risk', 'params'}
             Distribution quantity to evaluate; see :class:`SurvivalEstimator`.
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following the shared estimator contract.
@@ -2149,10 +2167,15 @@ class SurvivalSimulator(SurvivalEstimator):
 
         Returns
         -------
-        numpy.ndarray or dict of str to numpy.ndarray
+        numpy.ndarray, tuple or dict of str to numpy.ndarray
             A matrix ``(n_samples, n_times)`` for a time vector, a vector
             ``(n_samples,)`` for a scalar time or summary, or named parameter
-            arrays ``(n_samples, group_width)`` for ``params``.
+            arrays ``(n_samples, group_width)`` for ``params``. For models with
+            K > 1 causes, ``failure`` (the cumulative incidence functions),
+            ``density`` (subdensities) and ``hazard`` (cause-specific hazards)
+            have a trailing axis of length K, while ``survival`` is the
+            all-cause survival. ``survival_and_density`` returns the tuple
+            (survival, density, hazard).
 
         Notes
         -----
@@ -2206,7 +2229,8 @@ class SurvivalSimulator(SurvivalEstimator):
             self._init_model(X, None, None)
 
         # compute probability of event for each time (interval)
-        f = cast(numpy.ndarray, self.predict("failure", X, times))
+        # all-cause failure, also for competing-risks models
+        f = 1.0 - cast(numpy.ndarray, self.predict("survival", X, times))
         p = numpy.zeros_like(f)
         p[..., :-1] = f[..., 1:] - f[..., :-1]
         monot = f[..., 1:] >= f[..., :-1]

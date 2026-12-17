@@ -7,9 +7,12 @@ from survcraft import loss_modules as lm
 from survcraft import survival_modules as sm
 
 
-def competing_module(cause_modules=None, grid=None):
+DEFAULT_GRID = object()
+
+
+def competing_module(cause_modules=None, grid=DEFAULT_GRID):
     cause_modules = cause_modules or [sm.WeibullSurvivalModule(), sm.LogNormalSurvivalModule(), sm.ExponentialSurvivalModule()]
-    grid = torch.linspace(0.0, 5.0, 40) if grid is None else grid
+    grid = torch.linspace(0.0, 5.0, 40) if grid is DEFAULT_GRID else grid
     return sm.CompetingRisksSurvivalModule(cause_modules, grid)
 
 
@@ -17,81 +20,117 @@ def random_raw(module, n=6, dtype=torch.float32):
     return torch.randn(n, module.get_param_number(), dtype=dtype)
 
 
+def cause_module_outputs(module, mode, raw, times):
+    # (n, T, K): the given mode of each cause module, evaluated on its own
+    params = module.preprocess_params(raw)
+    return torch.stack([m(mode, params[name], times)[..., 0] if mode in sm.CAUSE_MODES else m(mode, params[name], times)
+                        for name, m in module.cause_modules.items()], dim=-1)
+
+
 def test_cause_modes_have_trailing_cause_axis():
     module = competing_module()
     raw = random_raw(module)
     times = torch.tensor([0.5, 1.0, 2.0, 4.0])
-    for mode in ["cif", "cs_density", "cs_hazard", "module_conditional_survival"]:
+    for mode in ["failure", "density", "hazard"]:
         assert module(mode, raw, times).shape == (6, 4, 3)
         assert module(mode, raw, torch.tensor(1.5)).shape == (6, 3)
-    for mode in ["failure", "survival", "density", "hazard"]:
-        assert module(mode, raw, times).shape == (6, 4)
+    # the all-cause survival has no cause axis
+    assert module("survival", raw, times).shape == (6, 4)
+    assert module("survival", raw, torch.tensor(1.5)).shape == (6,)
+    survival, density, hazard = module("survival_and_density", raw, times)
+    assert survival.shape == (6, 4) and density.shape == hazard.shape == (6, 4, 3)
 
 
 def test_single_risk_modules_are_one_cause_models():
     module = sm.WeibullSurvivalModule()
     raw = random_raw(module)
     times = torch.tensor([0.5, 1.0, 2.0])
-    for cause_mode, mode in [("cif", "failure"), ("cs_density", "density"),
-                             ("cs_hazard", "hazard"), ("module_conditional_survival", "survival")]:
-        out = module(cause_mode, raw, times)
+    for mode in ["failure", "density", "hazard"]:
+        out = module(mode, raw, times)
         assert out.shape == (6, 3, 1)
-        torch.testing.assert_close(out[..., 0], module(mode, raw, times))
+        torch.testing.assert_close(out[..., 0], module._evaluate(mode, raw, times))
+    assert module("survival", raw, times).shape == (6, 3)
 
 
 def test_competing_identities():
     module = competing_module()
     raw = random_raw(module)
     times = torch.linspace(0.0, 6.0, 25)  # extends beyond the grid
-    cif = module("cif", raw, times)
+    cif = module("failure", raw, times)
     survival = module("survival", raw, times)
 
     # all probability mass is either still at risk or assigned to one cause
     torch.testing.assert_close(cif.sum(-1) + survival, torch.ones_like(survival))
     assert (cif.diff(dim=1) >= -1e-7).all()
-    torch.testing.assert_close(survival, module("module_conditional_survival", raw, times).prod(-1))
-    torch.testing.assert_close(module("density", raw, times), module("cs_density", raw, times).sum(-1))
-    torch.testing.assert_close(module("hazard", raw, times), module("cs_hazard", raw, times).sum(-1))
+    # S = prod_k S_k, h_k = hazard of cause module k, f_k = h_k S
+    torch.testing.assert_close(survival, cause_module_outputs(module, "survival", raw, times).prod(-1))
+    hazard = module("hazard", raw, times[1:])
+    torch.testing.assert_close(hazard, cause_module_outputs(module, "hazard", raw, times[1:]))
+    torch.testing.assert_close(module("density", raw, times[1:]), hazard * survival[:, 1:, None])
 
 
 def test_cif_handles_unsorted_and_duplicate_times():
     module = competing_module()
     raw = random_raw(module)
     times = torch.tensor([3.0, 0.0, 1.0, 3.0, 1.0])
-    cif = module("cif", raw, times)
+    cif = module("failure", raw, times)
     order = torch.tensor([1, 2, 0])  # sorted unique: 0, 1, 3
-    torch.testing.assert_close(cif[:, [1, 2, 0]], module("cif", raw, times[order]))
+    torch.testing.assert_close(cif[:, [1, 2, 0]], module("failure", raw, times[order]))
     torch.testing.assert_close(cif[:, 0], cif[:, 3])
     assert (cif[:, 1] == 0).all()
 
 
-def test_cif_is_exact_for_constant_hazards():
+@pytest.mark.parametrize("grid", [torch.tensor([0.0, 1.0]), None], ids=["coarse-grid", "default-grid"])
+def test_cif_is_exact_for_constant_hazards(grid):
     # with exponential cause modules F_k(t) = h_k / h (1 - exp(-h t)), even on a coarse grid
-    module = competing_module([sm.ExponentialSurvivalModule() for _ in range(3)], torch.tensor([0.0, 1.0]))
+    module = competing_module([sm.ExponentialSurvivalModule() for _ in range(3)], grid)
     raw = random_raw(module, dtype=torch.float64)
     times = torch.tensor([0.3, 1.7, 4.0], dtype=torch.float64)
-    rates = module("cs_hazard", raw, times)  # constant in time
+    rates = module("hazard", raw, times)  # constant in time
     total = rates.sum(-1, keepdim=True)
     expected = rates / total * (1 - torch.exp(-total * times[:, None]))
-    torch.testing.assert_close(module("cif", raw.double(), times), expected)
+    torch.testing.assert_close(module("failure", raw.double(), times), expected)
 
 
 def test_cif_solves_the_ode():
-    # dF_k/dt = h_k(t) (1 - sum_j F_j(t)) = cs_density, checked by finite differences
+    # dF_k/dt = h_k(t) (1 - sum_j F_j(t)) = density, checked by finite differences
     module = competing_module(grid=torch.linspace(0.0, 4.0, 4000, dtype=torch.float64)).double()
     raw = random_raw(module, dtype=torch.float64)
     times = torch.linspace(0.5, 3.5, 7, dtype=torch.float64)
     step = 1e-3
-    cif_up = module("cif", raw, times + step)
-    cif_down = module("cif", raw, times - step)
+    cif_up = module("failure", raw, times + step)
+    cif_down = module("failure", raw, times - step)
     derivative = (cif_up - cif_down) / (2 * step)
-    torch.testing.assert_close(derivative, module("cs_density", raw, times), rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(derivative, module("density", raw, times), rtol=1e-3, atol=1e-4)
+
+
+def test_default_grid_adapts_to_the_requested_times():
+    # without time_grid, n_grid points up to max(times) are added at each call;
+    # the error shrinks with the spacing max(times) / n_grid
+    torch.manual_seed(0)
+    fine = competing_module(grid=torch.linspace(0.0, 30.0, 20000, dtype=torch.float64)).double()
+    cause_modules = list(fine.cause_modules.values())
+    adaptive = sm.CompetingRisksSurvivalModule(cause_modules, n_grid=400).double()
+    assert adaptive.time_grid is None
+    raw = random_raw(fine, dtype=torch.float64)
+    times = torch.tensor([0.5, 2.0], dtype=torch.float64)
+    torch.testing.assert_close(adaptive("failure", raw, times), fine("failure", raw, times), rtol=0, atol=2e-3)
+    far = torch.tensor([3.0, 30.0], dtype=torch.float64)
+    errors = [(sm.CompetingRisksSurvivalModule(cause_modules, n_grid=n).double()("failure", raw, far)
+               - fine("failure", raw, far)).abs().max() for n in (100, 400, 2000)]
+    assert errors[0] > errors[1] > errors[2]
+    for t in (times, far):
+        torch.testing.assert_close(adaptive("failure", raw, t).sum(-1) + adaptive("survival", raw, t),
+                                   torch.ones(6, 2, dtype=torch.float64))
+    # scalar zero time and empty times
+    assert (adaptive("failure", raw, torch.tensor(0.0, dtype=torch.float64)) == 0).all()
+    assert adaptive("failure", raw, torch.zeros(0, dtype=torch.float64)).shape == (6, 0, 3)
 
 
 def test_cif_gradients_are_finite():
     module = competing_module()
     raw = random_raw(module).requires_grad_()
-    module("cif", raw, torch.tensor([0.0, 0.0, 1.0, 10.0])).sum().backward()
+    module("failure", raw, torch.tensor([0.0, 0.0, 1.0, 10.0])).sum().backward()
     assert torch.isfinite(raw.grad).all()
 
 
@@ -100,6 +139,24 @@ def test_module_rejects_invalid_configuration():
         sm.CompetingRisksSurvivalModule([sm.WeibullSurvivalModule()], torch.tensor([0.0, 1.0]))
     with pytest.raises(ValueError, match="time_grid"):
         sm.CompetingRisksSurvivalModule([sm.WeibullSurvivalModule()] * 2, torch.tensor([0.5, 1.0]))
+    # composites only accept single-risk components
+    nested = competing_module()
+    with pytest.raises(ValueError, match="single-risk"):
+        sm.CompetingRisksSurvivalModule([nested, sm.WeibullSurvivalModule()])
+    with pytest.raises(ValueError, match="single-risk"):
+        sm.MixtureSurvivalModule([nested, sm.WeibullSurvivalModule()])
+    with pytest.raises(ValueError, match="single-risk"):
+        sm.ProportionalHazardSurvivalModule(baseline=nested)
+
+
+def test_select_cause():
+    x = torch.arange(24.).reshape(4, 2, 3)  # (n, T, K)
+    codes = torch.tensor([0, 1, 3, 2])
+    expected = torch.stack([x[0, :, 0], x[1, :, 0], x[2, :, 2], x[3, :, 1]])  # censored read cause 1
+    torch.testing.assert_close(lm._select_cause(x, codes), expected)
+    torch.testing.assert_close(lm._select_cause(x[:, 0], codes), expected[:, 0])
+    # a single cause absorbs every code
+    torch.testing.assert_close(lm._select_cause(x[..., :1], codes), x[..., 0])
 
 
 def torch_model(survival_module, n_features=3):
@@ -107,13 +164,16 @@ def torch_model(survival_module, n_features=3):
 
 
 @pytest.mark.parametrize("gpu_mode", [False, True])
-def test_competing_loss_equals_full_likelihood_for_one_cause(gpu_mode):
+def test_likelihood_of_one_cause_is_the_standard_likelihood(gpu_mode):
     model = torch_model(sm.WeibullSurvivalModule())
     x = torch.randn(20, 3)
-    times = torch.rand(20) * 3
+    times = torch.rand(20) * 3 + 0.01
     events = torch.rand(20) < 0.6
-    expected = lm.FullLikelihoodLoss(censoring_alpha=0.7, gpu_mode=gpu_mode)(model, x, events, times)
-    loss = lm.FullLikelihoodLoss(target="module_conditional", censoring_alpha=0.7, gpu_mode=gpu_mode)
+    idx = torch.arange(20)
+    density = model("density", x, times)[idx, idx, 0]
+    survival = model("survival", x, times)[idx, idx]
+    expected = -torch.where(events, torch.log(density), 0.7 * torch.log(survival)).mean()
+    loss = lm.FullLikelihoodLoss(censoring_alpha=0.7, gpu_mode=gpu_mode)
     torch.testing.assert_close(loss(model, x, events, times), expected)
     torch.testing.assert_close(loss(model, x, events.long(), times), expected)
 
@@ -126,17 +186,31 @@ def test_competing_loss_matches_manual_likelihood(gpu_mode):
     events = torch.randint(0, 4, (30,))
 
     idx = torch.arange(30)
-    cs_density = model("cs_density", x, times)[idx, idx]  # (n, K)
+    density = model("density", x, times)[idx, idx]  # (n, K) subdensities
     survival = model("survival", x, times)[idx, idx]
     observed = events > 0
     log_lik = torch.where(
         observed,
-        torch.log(cs_density[idx, (events - 1).clamp_min(0)]),
+        torch.log(density[idx, (events - 1).clamp_min(0)]),
         0.5 * torch.log(survival),
     )
     expected = -log_lik.mean()
-    loss = lm.FullLikelihoodLoss(target="module_conditional", censoring_alpha=0.5, gpu_mode=gpu_mode)
+    loss = lm.FullLikelihoodLoss(censoring_alpha=0.5, gpu_mode=gpu_mode)
     torch.testing.assert_close(loss(model, x, events, times), expected)
+
+
+def test_partial_likelihood_is_cause_specific():
+    model = torch_model(competing_module())
+    x, times = torch.randn(25, 3), torch.rand(25) * 3
+    events = torch.randint(0, 4, (25,))
+    hazard = model("hazard", x, times)  # (n, n, K): sample j at the time of sample i
+    expected = 0.0
+    for i in range(25):
+        if events[i] > 0:
+            k = events[i] - 1
+            risk_set = times >= times[i]
+            expected = expected - (torch.log(hazard[i, i, k]) - torch.log(hazard[risk_set, i, k].sum()))
+    torch.testing.assert_close(lm.PartialLikelihoodLoss()(model, x, events, times), expected)
 
 
 def competing_target(event, time):
@@ -154,7 +228,7 @@ def test_predictor_rejects_codes_beyond_causes():
         survival=ad.CompetingRisksSurvivalAdapter(
             cause_modules=[ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()]
         ),
-        loss=lm.FullLikelihoodLoss(target="module_conditional"),
+        loss=lm.FullLikelihoodLoss(),
         epochs=1,
         warm_start=True,
     )
@@ -167,9 +241,9 @@ def test_predictor_rejects_codes_beyond_causes():
 
 
 def reference_brier(model, x, events, times):
-    # the former single-risk BrierLoss: failure probabilities at unique event times
+    # the single-risk Brier: failure probabilities at unique event times
     grid = torch.unique(times[events] if events.any() else times)
-    preds = model("failure", x, grid)
+    preds = model("failure", x, grid)[..., 0]
     informative = (times[:, None] > grid) | events[:, None]
     positive = (times[:, None] <= grid) & events[:, None]
     return torch.nn.functional.mse_loss(preds[informative], positive[informative].float())
@@ -182,45 +256,12 @@ def test_brier_keeps_single_risk_objective(gpu_mode):
     times = torch.rand(20) * 3
     events = torch.rand(20) < 0.6
     expected = reference_brier(model, x, events, times)
-    torch.testing.assert_close(lm.BrierLoss(gpu_mode=gpu_mode)(model, x, events, times), expected)
-    # with one cause the module_conditional target reads any code as the event
-    loss = lm.BrierLoss("module_conditional", gpu_mode=gpu_mode)
+    loss = lm.BrierLoss(gpu_mode=gpu_mode)
     torch.testing.assert_close(loss(model, x, events, times), expected)
     torch.testing.assert_close(loss(model, x, events.long(), times), expected)
     # without events the grid falls back to all unique observed times
     none = torch.zeros(20, dtype=torch.bool)
-    torch.testing.assert_close(lm.BrierLoss(gpu_mode=gpu_mode)(model, x, none, times),
-                               reference_brier(model, x, none, times))
-
-
-def test_competing_brier_matches_manual_loop():
-    model = torch_model(competing_module())
-    x = torch.randn(25, 3)
-    times = torch.rand(25) * 3
-    events = torch.randint(0, 4, (25,))
-    utimes = torch.unique(times[events > 0])
-    S = model("module_conditional_survival", x, utimes)  # (n, T, K)
-
-    total, count = 0.0, 0
-    for i in range(len(times)):
-        for j, t in enumerate(utimes):
-            if times[i] > t:  # still at risk: every module-conditional survival should be 1
-                total += ((1 - S[i, j]) ** 2).sum()
-                count += S.shape[-1]
-            elif events[i] > 0:  # event of cause k: only S_k should be 0
-                total += S[i, j, events[i] - 1] ** 2
-                count += 1
-    expected = total / count
-    torch.testing.assert_close(lm.BrierLoss("module_conditional")(model, x, events, times), expected)
-
-
-def test_competing_brier_gradients():
-    model = torch_model(competing_module())
-    x, times = torch.randn(30, 3), torch.rand(30) * 3
-    events = torch.randint(0, 4, (30,))
-    loss = lm.BrierLoss("module_conditional")(model, x, events, times)
-    loss.backward()
-    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+    torch.testing.assert_close(loss(model, x, none, times), reference_brier(model, x, none, times))
 
 
 def competing_batch(n=30, seed=0):
@@ -228,52 +269,38 @@ def competing_batch(n=30, seed=0):
     return torch.randn(n, 3), torch.rand(n) * 3, torch.randint(0, 4, (n,))
 
 
-def test_check_survival_outcomes_targets():
+def test_check_survival_outcomes_returns_cause_codes():
     times = torch.rand(4)
     codes = torch.tensor([0, 2, 1, 0], dtype=torch.int32)
     flags = torch.tensor([False, True, True, False])
-    assert lm.check_survival_outcomes(codes, times).dtype is torch.bool
-    for target in ["cif", "module_conditional"]:
-        assert torch.equal(lm.check_survival_outcomes(codes, times, target), codes.long())
-        assert torch.equal(lm.check_survival_outcomes(flags, times, target), flags.long())
-    with pytest.raises(ValueError, match="target"):
-        lm.check_survival_outcomes(codes, times, "foo")
-    with pytest.raises(ValueError, match="target"):
-        lm.BrierBatchTimesLoss(target="foo")
+    assert torch.equal(lm.check_survival_outcomes(codes, times), codes.long())
+    assert torch.equal(lm.check_survival_outcomes(flags, times), flags.long())
+    with pytest.raises(TypeError):
+        lm.check_survival_outcomes(codes.float(), times)
 
 
 @pytest.mark.parametrize("criterion", ["brier", "bce"])
-@pytest.mark.parametrize("target", ["module_conditional", "cif"])
 @pytest.mark.parametrize("gpu_mode", [False, True])
-def test_competing_classification_matches_manual_loop(criterion, target, gpu_mode):
+def test_competing_classification_matches_manual_loop(criterion, gpu_mode):
     model = torch_model(competing_module())
     x, times, events = competing_batch()
     grid = torch.tensor([0.3, 1.0, 1.7, 2.5])
-    mode = "module_conditional_survival" if target == "module_conditional" else "cif"
-    p = model(mode, x, grid)  # (n, T, K)
+    cif = model("failure", x, grid)  # (n, T, K)
 
     def term(prob, label):
         if criterion == "brier":
             return (prob - label) ** 2
-        return -torch.log(prob) if label else -torch.log(1 - prob)
+        # torch's BCE, which clamps the log terms at -100
+        return torch.nn.functional.binary_cross_entropy(prob, torch.tensor(float(label)))
 
     terms = []
     for i in range(len(times)):
+        d = events[i].item()
         for j, u in enumerate(grid):
-            for k in range(p.shape[-1]):
-                d = events[i].item()
-                if target == "module_conditional":
-                    # survives every cause module while at risk, only cause d is observed afterwards
-                    if times[i] > u:
-                        terms.append(term(p[i, j, k], 1))
-                    elif d == k + 1:
-                        terms.append(term(p[i, j, k], 0))
-                else:
-                    # the CIF of cause k is 1 after an event of cause k, 0 after any other event
-                    if times[i] > u:
-                        terms.append(term(p[i, j, k], 0))
-                    elif d > 0:
-                        terms.append(term(p[i, j, k], int(d == k + 1)))
+            if times[i] > u:  # still at risk: no event of any cause yet
+                terms.append(term(cif[i, j].sum(), 0))  # all-cause failure, = 1 - S
+            elif d > 0:  # event of cause d by u
+                terms.append(term(cif[i, j, d - 1], 1))
     expected = torch.stack(terms).mean()
 
     base = lm.BrierBatchTimesLoss if criterion == "brier" else lm.BCEBatchTimesLoss
@@ -281,17 +308,16 @@ def test_competing_classification_matches_manual_loop(criterion, target, gpu_mod
     class Fixed(lm.ClassificationFixedTimesLoss):
         get_classification_loss = staticmethod(base.get_classification_loss)
 
-    loss = Fixed(grid, gpu_mode=gpu_mode, target=target)
+    loss = Fixed(grid, gpu_mode=gpu_mode)
     torch.testing.assert_close(loss(model, x, events, times), expected)
 
 
-@pytest.mark.parametrize("target", ["module_conditional", "cif"])
-def test_competing_classification_paths_match(target):
+def test_competing_classification_paths_match():
     model = torch_model(competing_module())
     x, times, events = competing_batch()
     values, grads = [], []
     for gpu_mode in [False, True]:
-        loss = lm.BCEBatchTimesLoss(max_times=10, gpu_mode=gpu_mode, target=target)
+        loss = lm.BCEBatchTimesLoss(max_times=10, gpu_mode=gpu_mode)
         value = loss(model, x, events, times)
         values.append(value)
         grads.append(torch.autograd.grad(value, tuple(model.parameters())))
@@ -301,29 +327,23 @@ def test_competing_classification_paths_match(target):
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("target", ["module_conditional", "cif", "all_cause"])
-def test_single_cause_targets_reproduce_all_cause_objective(target):
-    model = torch_model(sm.WeibullSurvivalModule())
-    x, times = torch.randn(20, 3), torch.rand(20) * 3
-    codes = torch.randint(0, 3, (20,))  # several codes on a one-cause model: any event
-    for loss_cls in [lm.BrierBatchTimesLoss, lm.BCEBatchTimesLoss]:
-        expected = loss_cls(target="all_cause")(model, x, codes > 0, times)
-        torch.testing.assert_close(loss_cls(target=target)(model, x, codes, times), expected)
-    torch.testing.assert_close(
-        lm.BrierLoss(target)(model, x, codes, times), lm.BrierLoss()(model, x, codes, times))
+def test_competing_brier_gradients():
+    model = torch_model(competing_module())
+    x, times, events = competing_batch()
+    lm.BrierLoss()(model, x, events, times).backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
 
 
 def test_brier_is_an_uncapped_batch_times_brier():
     model = torch_model(competing_module())
     x, times, events = competing_batch()
-    for target in ["module_conditional", "cif", "all_cause"]:
-        expected = lm.BrierBatchTimesLoss(max_times=None, unique_times=True, target=target)(model, x, events, times)
-        torch.testing.assert_close(lm.BrierLoss(target)(model, x, events, times), expected)
+    expected = lm.BrierBatchTimesLoss(max_times=None, unique_times=True)(model, x, events, times)
+    torch.testing.assert_close(lm.BrierLoss()(model, x, events, times), expected)
     # max_times=None keeps every candidate time
     assert len(lm.BrierBatchTimesLoss(max_times=None).get_times(events > 0, times)) == int((events > 0).sum())
 
 
-def test_module_conditional_masked_path_has_no_dynamic_indexing():
+def test_competing_masked_path_has_no_dynamic_indexing():
     model = torch_model(competing_module())
     x, times, events = competing_batch()
     loss = lm.BrierBatchTimesLoss(max_times=10, only_event_times=False, gpu_mode=True)
@@ -333,13 +353,14 @@ def test_module_conditional_masked_path_has_no_dynamic_indexing():
 
 
 @pytest.mark.parametrize("gpu_mode", [False, True])
-def test_competing_likelihood_reads_any_code_as_the_event_of_a_single_cause(gpu_mode):
+def test_single_risk_losses_read_any_code_as_the_event_of_the_single_cause(gpu_mode):
     # direct calls bypass the adapter: codes > 1 on a one-cause model must not index past it
     model = torch_model(sm.WeibullSurvivalModule())
     x, times = torch.randn(20, 3), torch.rand(20) * 3
     codes = torch.randint(0, 3, (20,))
-    loss = lm.FullLikelihoodLoss(target="module_conditional", gpu_mode=gpu_mode)
-    torch.testing.assert_close(loss(model, x, codes, times), loss(model, x, codes > 0, times))
+    for loss in [lm.FullLikelihoodLoss(gpu_mode=gpu_mode), lm.BrierLoss(gpu_mode=gpu_mode),
+                 lm.BCEBatchTimesLoss(gpu_mode=gpu_mode), lm.PartialLikelihoodLoss()]:
+        torch.testing.assert_close(loss(model, x, codes, times), loss(model, x, codes > 0, times))
 
 
 def test_predictor_collapses_codes_for_single_cause_models():
@@ -349,7 +370,7 @@ def test_predictor_collapses_codes_for_single_cause_models():
     predictor = ad.SurvivalPredictor(
         input=ad.FeedForwardNetAdapter(hidden_sizes=[4]),
         survival=ad.WeibullSurvivalAdapter(),
-        loss=lm.FullLikelihoodLoss(target="module_conditional") + lm.BrierLoss("module_conditional"),
+        loss=lm.FullLikelihoodLoss() + lm.BrierLoss(),
         epochs=1,
     )
     predictor.fit(X, competing_target(event, time), X, competing_target(event, time))
@@ -360,50 +381,38 @@ def test_predictor_collapses_codes_for_single_cause_models():
 def test_history_keys_describe_non_default_objective_arguments():
     assert lm.BrierLoss().history_key() == "BrierLoss"
     assert lm.BrierLoss(gpu_mode=True).history_key() == "BrierLoss"  # same value, same key
-    assert lm.BrierLoss("module_conditional").history_key() == "BrierLoss(target='module_conditional')"
-    assert lm.BrierBatchTimesLoss(max_times=8, target="all_cause").history_key() == \
-        "BrierBatchTimesLoss(max_times=8, target='all_cause')"
+    assert lm.BrierBatchTimesLoss(max_times=8).history_key() == "BrierBatchTimesLoss(max_times=8)"
     assert lm.FullLikelihoodLoss(0.5).history_key() == "FullLikelihoodLoss(censoring_alpha=0.5)"
     assert lm.PartialLikelihoodLoss().history_key() == "PartialLikelihoodLoss"  # float32 buffer at default
-    combination = lm.FullLikelihoodLoss(target="module_conditional") + 0.1 * lm.BrierLoss("cif")
-    assert combination.history_key() == "1 * FullLikelihoodLoss(target='module_conditional') + 0.1 * BrierLoss(target='cif')"
+    combination = lm.FullLikelihoodLoss() + 0.1 * lm.BrierBatchTimesLoss(max_times=8)
+    assert combination.history_key() == "1 * FullLikelihoodLoss + 0.1 * BrierBatchTimesLoss(max_times=8)"
 
 
-def test_history_keeps_losses_with_different_targets():
+def test_history_keeps_losses_with_different_arguments():
     rng = np.random.default_rng(3)
     X = rng.normal(size=(60, 2)).astype(np.float32)
     event, time = rng.integers(0, 3, size=60), rng.exponential(size=60)
-    test_losses = [lm.BrierLoss(), lm.BrierLoss("module_conditional"), lm.BrierLoss("cif")]
+    test_losses = [lm.BrierLoss(), lm.BrierBatchTimesLoss(max_times=5), lm.FullLikelihoodLoss(0.5)]
     predictor = ad.SurvivalPredictor(
         input=ad.FeedForwardNetAdapter(hidden_sizes=[4]),
         survival=ad.CompetingRisksSurvivalAdapter(
             cause_modules=[ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()]
         ),
-        loss=lm.FullLikelihoodLoss(target="module_conditional"),
+        loss=lm.FullLikelihoodLoss(),
         epochs=2,
         history=True,
     )
     predictor.train(X, event, time, test_data=(X, event, time), test_losses=test_losses)
     for _, test in predictor.train_history_:
-        assert set(test) == {"BrierLoss", "BrierLoss(target='module_conditional')", "BrierLoss(target='cif')"}
+        assert set(test) == {"BrierLoss", "BrierBatchTimesLoss(max_times=5)", "FullLikelihoodLoss(censoring_alpha=0.5)"}
 
 
-def test_likelihood_targets_are_validated():
-    with pytest.raises(ValueError, match="'module_conditional' target"):
-        lm.FullLikelihoodLoss(target="cif")  # same likelihood as "module_conditional"
-    with pytest.raises(ValueError, match="target"):
-        lm.FullLikelihoodLoss(target="foo")
+def test_losses_have_no_target_argument():
+    for loss_cls in [lm.FullLikelihoodLoss, lm.BrierLoss, lm.BrierBatchTimesLoss, lm.BCEBatchTimesLoss]:
+        with pytest.raises(TypeError):
+            loss_cls(target="all_cause")
     with pytest.raises(ValueError, match="legacy"):
-        lm.FullLikelihoodLoss(gpu_mode=None, target="module_conditional")
-    assert lm.FullLikelihoodLoss().target == "all_cause"
-
-
-def test_single_risk_losses_use_all_cause_indicator():
-    model = torch_model(sm.WeibullSurvivalModule())
-    x, times = torch.randn(20, 3), torch.rand(20) * 3
-    codes = torch.randint(0, 3, (20,))
-    for loss in [lm.FullLikelihoodLoss(), lm.PartialLikelihoodLoss(), lm.BrierLoss()]:
-        torch.testing.assert_close(loss(model, x, codes, times), loss(model, x, codes > 0, times))
+        lm.FullLikelihoodLoss(gpu_mode=None)
 
 
 def test_adapter_builds_cause_modules_from_their_own_cause():
@@ -430,13 +439,26 @@ def test_adapter_validation():
         ad.CompetingRisksSurvivalAdapter(cause_modules=[ad.WeibullSurvivalAdapter()]).get_module(None, None)
     with pytest.raises(ValueError, match="nonnegative integer"):
         ad.WeibullSurvivalAdapter().get_module(np.array([0, -1, 1, 0]), time)
-    # without outcomes the grid falls back to linspace(0, 1, n)
-    module = ad.CompetingRisksSurvivalAdapter(time_grid=5).get_module(None, None)
-    torch.testing.assert_close(module.time_grid, torch.linspace(0, 1, 5))
+    # without outcomes, or with time_grid=None, the module builds its grid at each call
+    assert ad.CompetingRisksSurvivalAdapter(time_grid=5).get_module(None, None).time_grid is None
+    assert ad.CompetingRisksSurvivalAdapter(time_grid=None).get_module(np.array([0, 1, 2, 0]), time).time_grid is None
+
+
+def test_predict_drops_the_unit_cause_axis_of_single_risk_models():
+    X = np.zeros((5, 2), dtype=np.float32)
+    times = np.array([0.5, 1.0, 2.0], dtype=np.float32)
+    single = ad.SurvivalSimulator(survival=ad.WeibullSurvivalAdapter())
+    competing = ad.SurvivalSimulator(survival=ad.CompetingRisksSurvivalAdapter())
+    for mode in ["failure", "density", "hazard", "survival"]:
+        assert single.predict(mode, X, times).shape == (5, 3)
+        assert single.predict(mode, X, times[0]).shape == (5,)
+        assert competing.predict(mode, X, times).shape == ((5, 3) if mode == "survival" else (5, 3, 2))
+    assert [p.shape for p in single.predict("survival_and_density", X, times)] == [(5, 3)] * 3
+    assert [p.shape for p in competing.predict("survival_and_density", X, times)] == [(5, 3), (5, 3, 2), (5, 3, 2)]
 
 
 def test_predictor_fits_competing_risks_targets():
-    # module-conditional exponential rates 1.0 and 0.5: cause 1 occurs first with probability 2/3
+    # exponential cause modules with rates 1.0 and 0.5: cause 1 occurs first with probability 2/3
     rng = np.random.default_rng(0)
     n = 512
     X = rng.normal(size=(n, 2)).astype(np.float32)
@@ -450,14 +472,14 @@ def test_predictor_fits_competing_risks_targets():
         survival=ad.CompetingRisksSurvivalAdapter(
             cause_modules=[ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()]
         ),
-        loss=lm.FullLikelihoodLoss(target="module_conditional"),
+        loss=lm.FullLikelihoodLoss(),
         epochs=60,
         batch_size=128,
         learning_rate=0.01,
     ).fit(X, y)
 
     times = np.array([0.5, 1.0, 20.0], dtype=np.float32)
-    cif = predictor.predict("cif", X, times)
+    cif = predictor.predict("failure", X, times)
     survival = predictor.predict("survival", X, times)
     assert cif.shape == (n, 3, 2)
     np.testing.assert_allclose(cif.sum(-1) + survival, 1.0, atol=1e-5)

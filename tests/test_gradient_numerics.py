@@ -37,7 +37,7 @@ def test_weibull_zero_time_gradients_match_positive_time_contributions(dtype, mo
     raw = torch.tensor([[0., 0.], [0., raw_shape_one], [0., 2.]],
                        dtype=dtype, requires_grad=True)
     module = sm.WeibullSurvivalModule().to(dtype)
-    output = module(mode, raw, torch.tensor([0., 1.], dtype=dtype))
+    output = module(mode, raw, torch.tensor([0., 1.], dtype=dtype))[..., 0]  # single cause
     if mode == "density":
         torch.testing.assert_close(output[:, 0], torch.zeros(3, dtype=dtype))
     else:
@@ -47,7 +47,7 @@ def test_weibull_zero_time_gradients_match_positive_time_contributions(dtype, mo
     output[:, 1].sum().backward()
     actual_grad = raw.grad.clone()
     raw.grad = None
-    module(mode, raw, torch.tensor([1.], dtype=dtype)).sum().backward()
+    module(mode, raw, torch.tensor([1.], dtype=dtype))[..., 0].sum().backward()
     assert actual_grad.isfinite().all()
     torch.testing.assert_close(actual_grad, raw.grad)
 

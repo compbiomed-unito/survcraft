@@ -6,9 +6,8 @@ from survcraft import adapters as ad, loss_modules as lm, survival_modules as sm
 
 
 class FixedClassificationLoss(lm.ClassificationFixedTimesLoss):
-    # PredictionTable only provides failure probabilities: test the all-cause path
-    def __init__(self, times, criterion, gpu_mode=False, target="all_cause"):
-        super().__init__(times, gpu_mode=gpu_mode, target=target)
+    def __init__(self, times, criterion, gpu_mode=False):
+        super().__init__(times, gpu_mode=gpu_mode)
         self.criterion = criterion
 
     def get_classification_loss(self):
@@ -16,14 +15,14 @@ class FixedClassificationLoss(lm.ClassificationFixedTimesLoss):
 
 
 class PredictionTable(torch.nn.Module):
-    """Failure probabilities given by a trainable (4, 3) logit table."""
+    """Single-cause failure probabilities given by a trainable (4, 3) logit table."""
     def __init__(self, dtype, device):
         super().__init__()
         self.logits = torch.nn.Parameter(torch.linspace(-2., 2., 12, dtype=dtype, device=device).reshape(4, 3))
 
     def forward(self, mode, x, times, *, check_divergence):
         assert mode == "failure"
-        return self.logits.sigmoid()
+        return self.logits.sigmoid().unsqueeze(-1)  # unit cause axis
 
 
 @pytest.fixture(params=["cpu", "cuda:0"])
@@ -46,7 +45,7 @@ def test_classification_values_and_gradients_match_indexed_reference(device, cri
     actual = loss(model, x, events, times)
     actual_grad = torch.autograd.grad(actual, model.logits)[0]
 
-    preds = model("failure", x, grid, check_divergence="no")
+    preds = model("failure", x, grid, check_divergence="no")[..., 0]
     informative = (times[:, None] > grid) | events[:, None]
     labels = (times[:, None] <= grid) & events[:, None]
     expected = criterion(preds[informative], labels[informative].to(dtype))
@@ -90,7 +89,7 @@ def test_empty_classification_objective_returns_nonfinite_loss(device, criterion
     times = torch.zeros(4, device=device)
 
     def model(mode, x, times, *, check_divergence):
-        return torch.full((4, len(times)), 0.5, device=device, requires_grad=True)
+        return torch.full((4, len(times), 1), 0.5, device=device, requires_grad=True)
 
     loss = FixedClassificationLoss(grid, criterion, gpu_mode=gpu_mode)(
         model, torch.zeros((4, 1), device=device), events, times)
@@ -131,7 +130,7 @@ def test_masked_reduction_has_no_dynamic_indexing_or_scalar_readback(device, cri
         loss = FixedClassificationLoss(grid, criterion, gpu_mode=True)
     else:
         loss_cls = lm.BrierBatchTimesLoss if criterion is torch.nn.functional.mse_loss else lm.BCEBatchTimesLoss
-        loss = loss_cls(max_times=3, only_event_times=False, gpu_mode=True, target="all_cause")
+        loss = loss_cls(max_times=3, only_event_times=False, gpu_mode=True)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
         value = loss(model, x, events, times, check_divergence="no")
         value.backward()

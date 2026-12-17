@@ -31,21 +31,19 @@ class DummyPlotModel:
         rates = 0.1 * (np.arange(K) + 1) + 0.01 * np.arange(n)[:, None]  # (n, K)
         mc_surv = np.exp(-rates[:, None, :] * times[None, :, None])  # (n, T, K)
 
-        if mode == "cif":
-            if K == 1:
-                return 1.0 - mc_surv
-            return (rates / rates.sum(axis=1, keepdims=True))[:, None, :] * (1.0 - mc_surv.prod(axis=-1))[..., None]
-        if mode == "module_conditional_survival":
-            return mc_surv
-        if mode == "cs_hazard":
-            return np.broadcast_to(rates[:, None, :], mc_surv.shape).copy()
-        if mode == "cs_density":
-            return rates[:, None, :] * mc_surv.prod(axis=-1, keepdims=True)
-        if mode == "density":
-            return rates[:, None, 0] * mc_surv[..., 0]
-        if mode == "hazard":
-            return np.broadcast_to(rates[:, :1], (n, len(times))).copy()
-        raise AssertionError(f"Unexpected prediction mode: {mode}")
+        survival = mc_surv.prod(axis=-1)  # all-cause, (n, T)
+        if mode == "survival":
+            return survival
+        if mode == "failure":  # cumulative incidence functions
+            pred = (rates / rates.sum(axis=1, keepdims=True))[:, None, :] * (1.0 - survival)[..., None]
+        elif mode == "hazard":  # cause-specific hazards
+            pred = np.broadcast_to(rates[:, None, :], mc_surv.shape).copy()
+        elif mode == "density":  # subdensities
+            pred = rates[:, None, :] * survival[..., None]
+        else:
+            raise AssertionError(f"Unexpected prediction mode: {mode}")
+        # like SurvivalEstimator.predict, drop the unit cause axis of single-risk models
+        return pred[..., 0] if K == 1 else pred
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +63,7 @@ def test_plot_expected_survival_draws_one_panel_per_group_plus_overview():
     fig = plotting.plot_expected_survival(model, X, partition=partition, y=np.column_stack([time, event]))
 
     mode, shape, times_used = model.predict_calls[0]
-    assert mode == "cif"
+    assert mode == "failure"
     assert shape == (8, 4)
     assert len(times_used) == 200
     assert times_used[-1] == pytest.approx(20.0)
@@ -104,7 +102,7 @@ def test_plot_outputs_single_cause_uses_inferred_max_time_and_builds_expected_ax
     captured = capsys.readouterr()
 
     assert "estimated max time:" in captured.out
-    assert [call[0] for call in model.predict_calls] == ["cif", "density", "hazard"]
+    assert [call[0] for call in model.predict_calls] == ["failure", "density", "hazard"]
 
     first_times = model.predict_calls[0][2]
     assert len(first_times) == 101
@@ -130,15 +128,16 @@ def test_plot_outputs_competing_risks_with_outcomes():
 
     plotting.plot_outputs(model, X, y=y, max_time=6.0)
 
-    assert sorted(call[0] for call in model.predict_calls) == [
-        "cif", "cs_density", "cs_hazard", "module_conditional_survival",
-    ]
+    assert [call[0] for call in model.predict_calls] == ["failure", "density", "hazard"]
     fig = plt.gcf()
     assert [sf.get_suptitle() for sf in fig.subfigs] == ["Cause 1", "Cause 2"]
     for k, subfig in enumerate(fig.subfigs, start=1):
         panels = [ax for ax in subfig.axes if ax.get_title(loc="left")]
-        assert len(panels) == 6  # 2 rows x 3 columns, plus a colorbar axis not counted
-        assert panels[3].get_title(loc="left") == f"CIF $F_{k}(t)$"
+        assert len(panels) == 4  # 1 row x 4 columns, plus a colorbar axis not counted
+        assert [ax.get_title(loc="left") for ax in panels] == [
+            f"CIF $F_{k}(t)$", f"Subdensity $f_{k}(t)$",
+            f"Cause-specific hazard $h_{k}(t)$", f"Subdistribution hazard of cause {k}",
+        ]
 
 
 def test_get_training_history_table_returns_train_and_test_metrics():

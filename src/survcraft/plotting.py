@@ -33,14 +33,19 @@ def _extract_times_events(y):
     return y[:, 0], y[:, 1]
 
 
+def _with_cause_axis(pred):
+    r"""Restore the unit cause axis that predict drops for single-risk models."""
+    return pred[..., np.newaxis] if pred.ndim == 2 else pred
+
+
 def plot_outputs(model, X, y=None, max_time=None):
     r"""Plot the predicted failure, density, and hazard curves of each sample, one block per cause.
 
     Parameters
     ----------
     model : SurvivalEstimator
-        Initialized estimator; models with several causes must support the
-        ``module_conditional_survival``, ``cif``, ``cs_density``, and ``cs_hazard`` modes.
+        Initialized estimator supporting the ``failure``, ``density``, and
+        ``hazard`` modes.
     X : numpy.ndarray, shape (n_samples, n_features)
         Features of the samples.
     y : structured array or numpy.ndarray of shape (n_samples, 2), optional
@@ -57,13 +62,10 @@ def plot_outputs(model, X, y=None, max_time=None):
     Notes
     -----
     A single-cause model gets one row with :math:`F(t)`, :math:`f(t)`, and
-    :math:`h(t)`. With K > 1 causes, the block of cause k has the module-conditional
-    :math:`1 - S_k(t)`, :math:`f_k(t) = h_k(t) S_k(t)`, and :math:`h_k(t)` in
-    its first row, and in its second row the quantities adjusted for the
-    competing causes: the CIF :math:`F_k(t)`, the subdensity
-    :math:`f_k(t)\prod_{j\neq k}S_j(t)`, and the subdistribution hazard
-    :math:`f_k(t)\prod_{j\neq k}S_j(t) / (1 - F_k(t))`. The cause-specific
-    hazard is not shown separately since it equals :math:`h_k(t)`.
+    :math:`h(t)`. With K > 1 causes, the block of cause k has one row with
+    the CIF :math:`F_k(t)`, the subdensity :math:`f_k(t)`, the cause-specific
+    hazard :math:`h_k(t) = f_k(t) / S(t)`, and the subdistribution hazard
+    :math:`f_k(t) / (1 - F_k(t))`.
 
     With y, samples with an event of the cause of a block are colored by the
     percentage rank of their event time (0 earliest, 100 latest) with the
@@ -86,25 +88,21 @@ def plot_outputs(model, X, y=None, max_time=None):
         pred = model.predict(mode, X, time_grid[1:])
         return np.concatenate([np.full_like(pred[:, :1], np.nan), pred], axis=1)
 
-    cif = model.predict("cif", X, time_grid)
-    n_causes = cif.shape[-1]
+    failure = _with_cause_axis(model.predict("failure", X, time_grid))
+    density = _with_cause_axis(model.predict("density", X, time_grid))
+    hazard = _with_cause_axis(tail("hazard"))
+    n_causes = failure.shape[-1]
     if n_causes == 1:
         # rows[k] lists (title, values of shape (n_samples, n_times)) per panel row
-        rows = [[[("Failure $F(t)$", cif[..., 0]),
-                  ("Density $f(t)$", model.predict("density", X, time_grid)),
-                  ("Hazard $h(t)$", tail("hazard"))]]]
+        rows = [[[("Failure $F(t)$", failure[..., 0]),
+                  ("Density $f(t)$", density[..., 0]),
+                  ("Hazard $h(t)$", hazard[..., 0])]]]
     else:
-        module_conditional_failure = 1.0 - model.predict("module_conditional_survival", X, time_grid)
-        hazard = tail("cs_hazard")
-        module_conditional_density = hazard * (1.0 - module_conditional_failure)
-        cs_density = model.predict("cs_density", X, time_grid)
         with np.errstate(divide="ignore", invalid="ignore"):
-            sub_hazard = cs_density / (1.0 - cif)
-        rows = [[[(f"Module-conditional failure $1 - S_{k + 1}(t)$", module_conditional_failure[..., k]),
-                  (f"Module-conditional density $f_{k + 1}(t)$", module_conditional_density[..., k]),
-                  (f"Module-conditional hazard $h_{k + 1}(t)$", hazard[..., k])],
-                 [(f"CIF $F_{k + 1}(t)$", cif[..., k]),
-                  (f"Subdensity of cause {k + 1}", cs_density[..., k]),
+            sub_hazard = density / (1.0 - failure)
+        rows = [[[(f"CIF $F_{k + 1}(t)$", failure[..., k]),
+                  (f"Subdensity $f_{k + 1}(t)$", density[..., k]),
+                  (f"Cause-specific hazard $h_{k + 1}(t)$", hazard[..., k]),
                   (f"Subdistribution hazard of cause {k + 1}", sub_hazard[..., k])]]
                 for k in range(n_causes)]
 
@@ -118,7 +116,7 @@ def plot_outputs(model, X, y=None, max_time=None):
     fig = plt.figure(figsize=(16, 4 * n_rows * n_causes), layout="constrained")
     subfigs = np.atleast_1d(fig.subfigures(n_causes, 1))
     for k, (subfig, block) in enumerate(zip(subfigs, rows)):
-        axes = subfig.subplots(n_rows, 3, sharex=True, squeeze=False)
+        axes = subfig.subplots(n_rows, len(block[0]), sharex=True, squeeze=False)
         if n_causes > 1:
             subfig.suptitle(f"Cause {k + 1}", fontweight="bold")
         if times is not None:
@@ -264,7 +262,7 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
     Parameters
     ----------
     model : SurvivalEstimator
-        Initialized estimator supporting the ``cif`` mode.
+        Initialized estimator supporting the ``failure`` mode.
     X : numpy.ndarray, shape (n_samples, n_features)
         Features of the samples.
     partition : numpy.ndarray of int, shape (n_samples,), optional
@@ -322,7 +320,7 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
     if time_grid is None:
         max_time = times.max() if times is not None else detect_max_survival_time(model, X)
         time_grid = np.linspace(0.0, max_time, 200)
-    cif = model.predict("cif", X, time_grid)
+    cif = _with_cause_axis(model.predict("failure", X, time_grid))
     n_causes = cif.shape[-1]
     show_empirical = show_empirical and times is not None
     if show_empirical and events.max() > n_causes:

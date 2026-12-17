@@ -42,9 +42,9 @@ def test_sampling_uses_interval_probabilities_midpoints_and_final_censoring(grid
     X = np.zeros((128, 1), dtype=np.float32)
 
     def predict(mode, features, times):
-        assert mode == "failure"
+        assert mode == "survival"  # simulate samples the all-cause failure 1 - S
         assert times.dtype == np.float32
-        return np.tile(np.array([0, 0.25, 0.75], dtype=np.float32), (len(features), 1))
+        return 1 - np.tile(np.array([0, 0.25, 0.75], dtype=np.float32), (len(features), 1))
 
     monkeypatch.setattr(simulator, "predict", predict)
     result = simulator.simulate(X, grid, seed=7)
@@ -65,7 +65,7 @@ def test_certain_events_and_censoring_with_minimal_and_large_grids(grid, monkeyp
     X = np.zeros((2, 1), dtype=np.float32)
     failure = np.zeros((2, len(grid)), dtype=np.float32)
     failure[0, -1] = 1
-    monkeypatch.setattr(simulator, "predict", lambda *args: failure)
+    monkeypatch.setattr(simulator, "predict", lambda *args: 1 - failure)
 
     result = simulator.simulate(X, grid, seed=0)
     normalized_grid = np.asarray(grid, dtype=np.float32).astype(np.float64)

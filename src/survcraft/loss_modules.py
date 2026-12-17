@@ -24,16 +24,8 @@ __all__ = [
 ]
 
 
-# Outcome encodings understood by check_survival_outcomes, each mapped to the
-# prediction mode a classification loss requests for that target:
-# - "all_cause": all-cause failure F(t) = 1 - S(t), shape (n, T);
-# - "cif": cumulative incidence functions F_k(t), shape (n, T, K);
-# - "module_conditional": module-conditional survivals S_k(t) of each cause-specific module, (n, T, K).
-TARGET_MODES = {"all_cause": "failure", "cif": "cif", "module_conditional": "module_conditional_survival"}
-
-
-def check_survival_outcomes(events, times, target="all_cause"):
-    r"""Check event dtype and outcome shapes, returning the target encoding.
+def check_survival_outcomes(events, times):
+    r"""Check event dtype and outcome shapes, returning integer cause codes.
 
     Parameters
     ----------
@@ -42,25 +34,18 @@ def check_survival_outcomes(events, times, target="all_cause"):
         and k >= 1 for an event of cause k.
     times : torch.Tensor, shape (n_samples,)
         Matching event or censoring times.
-    target : {"all_cause", "cif", "module_conditional"}, default="all_cause"
-        Outcome encoding required by the caller. ``"all_cause"`` collapses
-        causes into a single event; ``"cif"`` and ``"module_conditional"`` keep the cause
-        codes, as needed by competing-risks objectives.
 
     Returns
     -------
-    torch.Tensor of bool or int64, shape (n_samples,)
-        For ``"all_cause"``, ``events`` itself if boolean, otherwise the
-        all-cause indicator ``events > 0``. For ``"cif"`` and ``"module_conditional"``,
-        int64 cause codes; a boolean tensor becomes codes 0/1.
+    torch.Tensor of int64, shape (n_samples,)
+        Cause codes; a boolean tensor becomes codes 0/1 (a single cause).
 
     Raises
     ------
     TypeError
         If events is neither boolean nor integer.
     ValueError
-        If events is not one-dimensional, times has a different shape, or
-        target is unknown.
+        If events is not one-dimensional or times has a different shape.
 
     Notes
     -----
@@ -71,8 +56,6 @@ def check_survival_outcomes(events, times, target="all_cause"):
     (:meth:`survcraft.adapters.SurvivalPredictor.train`). Callers must satisfy
     the full loss contract.
     """
-    if target not in TARGET_MODES:
-        raise ValueError(f"target must be one of {sorted(TARGET_MODES)}, got {target!r}")
     if events.dtype is not torch.bool and (events.is_floating_point() or events.is_complex()):
         raise TypeError(
             f"Expected events to be a boolean vector or integer cause codes, got {events.dtype}"
@@ -86,12 +69,38 @@ def check_survival_outcomes(events, times, target="all_cause"):
         raise ValueError(
             f"Expected event and time to be equal length vectors, got {events.shape=} != {times.shape=}"
         )
-    if target == "all_cause":
-        # single-risk objectives treat an event of any cause as an event
-        return events if events.dtype is torch.bool else events > 0
-    # competing-risks targets keep the codes; .long() is a no-op for int64
-    # and maps booleans to codes 0/1 (a single cause)
+    # .long() is a no-op for int64 and maps booleans to codes 0/1
     return events.long()
+
+
+def _select_cause(x, events):
+    r"""Select, for each sample, the cause axis entry of its observed cause.
+
+    Parameters
+    ----------
+    x : torch.Tensor, shape (n_samples, ..., n_causes)
+        Cause-specific predictions, with any axes between samples and causes.
+    events : torch.Tensor of int64, shape (n_samples,)
+        Cause codes, 0 meaning right censoring.
+
+    Returns
+    -------
+    torch.Tensor, shape (n_samples, ...)
+        ``x[i, ..., events[i] - 1]``; censored samples read cause 1.
+
+    Notes
+    -----
+    A single cause absorbs every event, whatever its code: selecting the only
+    column is free (no readback) and keeps direct calls, which bypass the
+    adapter, safe. For K > 1 codes are assumed not to exceed K: that check
+    needs a device-to-host readback, so it is done once on the CPU by the
+    adapter; an out-of-range code makes gather fail, not pass silently.
+    """
+    if x.shape[-1] == 1:
+        return x[..., 0]
+    # code k -> column k-1, broadcast over the axes between samples and causes
+    idx = (events - 1).clamp_min(0).view(-1, *[1] * (x.ndim - 1)).expand(*x.shape[:-1], 1)
+    return x.gather(-1, idx).squeeze(-1)
 
 
 def _is_default(value, default):
@@ -120,11 +129,16 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
     Notes
     -----
     Each loss is called as ``loss(model, x, event, time)``. Features have
-    shape ``(n_samples, n_features)``, boolean event indicators and floating
-    times have shape ``(n_samples,)``. Times must be finite and nonnegative;
-    True denotes an observed event, False right censoring. The model
-    implements :class:`survcraft.adapters.TorchModel` prediction modes,
-    returning matrices for shared time vectors and vectors for summaries.
+    shape ``(n_samples, n_features)``; events and floating times have shape
+    ``(n_samples,)``. Times must be finite and nonnegative. Events are
+    boolean indicators (True for an observed event, False for right
+    censoring) or integer cause codes (0 for right censoring, k >= 1 for
+    cause k). The model implements :class:`survcraft.adapters.TorchModel`
+    prediction modes, following the
+    :class:`survcraft.survival_modules.BaseSurvivalModule` contract: shared
+    time vectors give ``(n_samples, n_times, n_causes)`` for failure,
+    density and hazard and ``(n_samples, n_times)`` for survival, with
+    ``n_causes = 1`` for single-risk models; summaries give vectors.
 
     Losses return a zero-dimensional tensor to minimize. Not all objectives
     yield finite or differentiable results for empty or event-free inputs.
@@ -187,7 +201,7 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
         str
             The class name alone when every objective argument has its
             default value, e.g. ``"BrierLoss"``, otherwise followed by the
-            non-default arguments, e.g. ``"BrierLoss(target='module_conditional')"``.
+            non-default arguments, e.g. ``"FullLikelihoodLoss(censoring_alpha=0.5)"``.
             Losses that differ only in implementation options (gpu_mode)
             share a key, as they compute the same value.
         """
@@ -205,8 +219,8 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
             contract of survcraft.adapters.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
-        event : torch.Tensor of bool, shape (n_samples,)
-            True for an observed event, False for right censoring.
+        event : torch.Tensor of bool or int, shape (n_samples,)
+            Observed-event indicators or cause codes (0 for right censoring).
         time : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -338,7 +352,7 @@ class LinearCombinationLoss(BaseSurvivalLoss):
         Returns
         -------
         str
-            For example ``"1 * FullLikelihoodLoss + 0.1 * BrierLoss(target='module_conditional')"``.
+            For example ``"1 * FullLikelihoodLoss + 0.1 * BrierLoss"``.
         """
         return " + ".join(
             f"{c.item():g} * {l.history_key()}" for l, c in zip(self.losses, self.coeffs)
@@ -354,90 +368,6 @@ class LinearCombinationLoss(BaseSurvivalLoss):
         """
         return " + ".join(f"{c} * {l}" for l, c in zip(self.losses, self.coeffs))
 
-def _use_parallelized_standard_fll(model, gpu):
-    r"""Decide whether one joint survival/density call is the cheaper path for standard likelihood.
-
-    Parameters
-    ----------
-    model : callable
-        Model passed to the loss.
-    gpu : bool
-        Evaluation path of the loss.
-
-    Returns
-    -------
-    bool
-        True to use `compute_standard_fll_parallelized`, False to use
-        `compute_standard_fll`.
-
-    Notes
-    -----
-    Both paths compute the same value; they differ in cost.
-
-    - Without a survival module, or if the module cannot evaluate
-      ``"survival_and_density"`` at per-sample times natively (it would fall
-      back to an (n, n) matrix), the two-call path is kept.
-    - ``gpu=True``: the two-call path already evaluates every row for both
-      outputs, so one joint call does no extra module work and runs the
-      input network and parameter transform once instead of twice. Always
-      joint.
-    - ``gpu=False``: the two-call path evaluates density only on events and
-      survival only on censored samples (n rows in total, network included);
-      the joint call evaluates both outputs on every row. Sharing per-row
-      intermediates is not expected to compensate for the additional work,
-      so it is used only if the module declares ``prefer_joint_call = True``
-
-    The decision reads class attributes only: no device synchronization.
-    """
-    module = getattr(model, "survival_module", None)
-    if module is None:
-        return False
-    if "survival_and_density" not in getattr(module, "per_sample_modes", ()):
-        return False
-    return gpu or bool(getattr(module, "prefer_joint_call", False))
-
-
-def compute_standard_fll_parallelized(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
-    r"""Evaluate the standard full negative log likelihood with one joint model call.
-
-    Same value and signature as `compute_standard_fll`, but survival and
-    density come from a single ``"survival_and_density"`` call instead of two
-    separate ones. This pays off for modules that derive one quantity from the
-    other (e.g. density = hazard * survival, or finite-element models whose
-    survival and density share an expensive solve), because the shared
-    intermediates are computed once.
-
-    Parameters
-    ----------
-    model, x, events, times, censoring_alpha, check_divergence
-        As in `compute_standard_fll`.
-    gpu : bool
-        Unused: the joint call already evaluates the whole batch with fixed
-        shapes, which is the gpu path; it is kept for a uniform signature.
-
-    Returns
-    -------
-    torch.Tensor, shape ()
-        :math:`-\frac1N\sum_i[e_i\log f_i(t_i)+\alpha(1-e_i)\log S_i(t_i)]`.
-
-    Notes
-    -----
-    Each sample is evaluated only at its own time (per-sample times of
-    shape (n, 1)), so modules listing ``"survival_and_density"`` in
-    ``per_sample_modes`` do O(n) work. :class:`FullLikelihoodLoss` selects
-    it through ``joint_call`` (by default when :func:`_use_parallelized_standard_fll` says
-    it is cheaper).
-    """
-    # one call: both outputs of shape (n, 1), sample i at its own time t_i
-    survival, density = model("survival_and_density", x, times.unsqueeze(-1),
-                              check_divergence=check_divergence)
-    # keep f on events and S on censored samples; the other entries become 1
-    # (log 0) and masked_fill blocks their gradient, as on the gpu path
-    density = density[:, 0].masked_fill(~events, 1.0)
-    survival = survival[:, 0].masked_fill(events, 1.0)
-    return _standard_fll_from_predictions(density, survival, censoring_alpha)
-
-
 def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence):
     r"""Evaluate each sample at specific, paired times.
 
@@ -451,7 +381,7 @@ def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence
         times of shape (n, 1) and returning (n, 1) or (n, 1, K), as
         :class:`survcraft.adapters.TorchModel` does.
     mode : str
-        Prediction mode, e.g. ``"density"``, ``"survival"``, ``"cs_hazard"``.
+        Prediction mode, e.g. ``"survival"`` or ``"hazard"``.
     x : torch.Tensor, shape (n, n_features)
         Feature matrix.
     times : torch.Tensor, shape (n,)
@@ -499,15 +429,15 @@ def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence
     return full.index_put((rows,), preds)
 
 
-def compute_standard_fll(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
-    r"""Evaluate the standard full negative log likelihood of the all-cause time.
+def compute_fll(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
+    r"""Evaluate the full negative log likelihood of (time, cause) outcomes.
 
     Parameters
     ----------
     model, x, times
         As in :meth:`FullLikelihoodLoss.forward`.
-    events : torch.Tensor of bool, shape (n,)
-        All-cause event indicators.
+    events : torch.Tensor of int64, shape (n,)
+        Cause codes, 0 meaning right censoring.
     gpu : bool
         Evaluation path of :func:`_evaluate_at_paired_times`.
     censoring_alpha : float
@@ -518,85 +448,28 @@ def compute_standard_fll(model, x, events, times, gpu, censoring_alpha, check_di
     Returns
     -------
     torch.Tensor, shape ()
-        :math:`-\frac1N\sum_i[e_i\log f_i(t_i)+\alpha(1-e_i)\log S_i(t_i)]`,
-        with logarithms floored by :func:`safe_log`.
-    """
-    # f on events, S on censored samples; the other entries are 1 (log 0)
-    density = _evaluate_at_paired_times(model, "density", x, times, events, gpu, check_divergence)
-    survival = _evaluate_at_paired_times(model, "survival", x, times, ~events, gpu, check_divergence)
-
-    return _standard_fll_from_predictions(density, survival, censoring_alpha)
-
-
-def _standard_fll_from_predictions(density, survival, censoring_alpha):
-    r"""Reduce aligned density and survival predictions to the standard full negative log likelihood.
-
-    Parameters
-    ----------
-    density, survival : torch.Tensor, shape (n,)
-        f_i(t_i) on events and S_i(t_i) on censored samples, 1.0 elsewhere.
-    censoring_alpha : float
-        Weight of the censored term.
-
-    Returns
-    -------
-    torch.Tensor, shape ()
-        Mean negative log likelihood (see :func:`compute_standard_fll`).
-    """
-    log_lik = safe_log(density) + censoring_alpha * safe_log(survival)
-    return -log_lik.mean()
-
-
-def compute_competing_fll(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
-    r"""Evaluate the competing-risks full negative log likelihood through module-conditional terms.
-
-    Parameters
-    ----------
-    model, x, times
-        As in :meth:`FullLikelihoodLoss.forward`.
-    events : torch.Tensor of int64, shape (n,)
-        Cause codes, 0 meaning right censoring.
-    gpu, censoring_alpha, check_divergence
-        As in :func:`compute_standard_fll`.
-
-    Returns
-    -------
-    torch.Tensor, shape ()
-        With module-conditional hazards :math:`h_k` and survivals :math:`S_k`, the
-        subdensity of cause k is :math:`h_kS=h_k\prod_jS_j`, so
+        With cause-specific hazards :math:`h_k` and all-cause survival
+        :math:`S`, the subdensity of cause k is :math:`h_kS`, so
 
         .. math::
 
             L=-\frac1N\sum_i\Bigl[[d_i>0]\log h_{d_i}(t_i)
-                +w_i\sum_k\log S_k(t_i)\Bigr],\qquad
-            w_i=[d_i>0]+\alpha[d_i=0].
+                +w_i\log S(t_i)\Bigr],\qquad
+            w_i=[d_i>0]+\alpha[d_i=0],
 
-        Only module-conditional functions appear, each inside its own logarithm: no
-        product of probabilities is formed (and cannot underflow) and no
-        cumulative incidence integral is needed.
+        with logarithms floored by :func:`safe_log`.
     """
     observed = events > 0
 
-    # S_k(t_i) is needed for every sample: (n, K)
-    module_conditional_survival = _evaluate_at_paired_times(model, "module_conditional_survival", x, times, None, gpu, check_divergence)
+    # S(t_i) is needed for every sample: (n,)
+    survival = _evaluate_at_paired_times(model, "survival", x, times, None, gpu, check_divergence)
     # h_k(t_i) only for events; censored rows hold 1 in every column: (n, K)
-    cs_hazard = _evaluate_at_paired_times(model, "cs_hazard", x, times, observed, gpu, check_divergence)
+    hazards = _evaluate_at_paired_times(model, "hazard", x, times, observed, gpu, check_divergence)
+    # hazard of the observed cause, 1 (log 0) for censored samples: (n,)
+    hazard = _select_cause(hazards, events)
 
-    # Hazard of the observed cause: (n,)
-    if cs_hazard.shape[-1] == 1:  # if there is only one cause, the hazard is in column 0
-        # A single cause absorbs every event, whatever its code: codes > 1 on
-        # a single-risk model mean "event". Selecting the only column is free
-        # (no readback) and keeps direct calls, which bypass the adapter, safe.
-        hazard = cs_hazard[:, 0]
-    else: 
-        # code k -> column k-1. Censored rows (code 0) read column 0, which
-        # holds 1. Codes are assumed not to exceed K: that check needs a
-        # device-to-host readback, so it is done once on the CPU by the
-        # adapter; an out-of-range code makes gather fail, not pass silently.
-        hazard = cs_hazard.gather(-1, (events - 1).clamp_min(0).unsqueeze(-1)).squeeze(-1)  # in this context "gather" returns the hazard of the observed cause, or 1 for censored samples
-
-    weight = torch.where(observed, 1.0, censoring_alpha).to(module_conditional_survival.dtype)
-    log_lik = safe_log(hazard) + weight * safe_log(module_conditional_survival).sum(dim=-1)
+    weight = torch.where(observed, 1.0, censoring_alpha).to(survival.dtype)
+    log_lik = safe_log(hazard) + weight * safe_log(survival)
     return -log_lik.mean()
 
 
@@ -612,18 +485,6 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         (no data-dependent indexing), or only on the samples each term needs
         when False. Both compute the same value, except in training mode with
         batch-dependent layers (e.g. BatchNorm), whose statistics then differ.
-    target : {"all_cause", "module_conditional"}, default="all_cause"
-        Likelihood of the all-cause outcome, ignoring causes, or of the
-        (time, cause) outcome of a competing-risks model, evaluated through
-        its module-conditional distributions.
-    joint_call : {"auto", True, False}, default="auto"
-        For ``"all_cause"`` only: evaluate survival and density with one
-        ``"survival_and_density"`` call (:func:`compute_standard_fll_parallelized`)
-        or with two separate calls (:func:`compute_standard_fll`). ``"auto"``
-        chooses per call with :func:`_use_parallelized_standard_fll`. Both give the same
-        value, so this is not part of :meth:`history_key`; the joint call
-        evaluates the whole batch even with gpu_mode=False, which matters
-        only for batch-dependent layers in training mode.
 
     Attributes
     ----------
@@ -631,81 +492,50 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         Weight of the censored term.
     gpu : bool
         Selected evaluation path.
-    target : str
-        Selected likelihood.
-    joint_call : str or bool
-        Selected evaluation strategy for ``"all_cause"``.
 
     Raises
     ------
     ValueError
-        If censoring_alpha is negative, target is unknown (``"cif"`` included,
-        see Notes), gpu_mode is not a boolean (the legacy reference path
-        selected by None has been removed), or joint_call is not one of
-        ``"auto"``, True, False.
+        If censoring_alpha is negative or gpu_mode is not a boolean (the
+        legacy reference path selected by None has been removed).
 
     Notes
     -----
-    **all_cause.** For batch size N, all-cause event indicators
-    :math:`e_i=[d_i>0]` and observed times :math:`t_i`,
-
-    .. math::
-
-        L=-\frac1N\sum_i\left[
-            e_i\ell(f_i(t_i))
-            +\alpha(1-e_i)\ell(S_i(t_i))\right],
-
-    with :math:`\ell` the floored logarithm :func:`safe_log`.
-
-    On a competing-risks model this constrains only the all-cause
-    distribution :math:`f=\sum_kh_kS`: the causes are ignored and the module-conditional
-    distributions are not identified separately.
-
-    **module_conditional.** Events are cause codes :math:`d_i\in\{0,\dots,K\}`, 0 meaning
-    right censoring; a boolean indicator is read as a single cause. The
-    likelihood of the observed (time, cause) pairs uses the subdensity
-    :math:`f_k=h_kS` of the observed cause. Since :math:`f_k=h_k\prod_jS_j`
-    and :math:`S=\prod_jS_j` in terms of the module-conditional hazards :math:`h_k`
-    (mode ``cs_hazard``) and survivals :math:`S_k` (mode ``module_conditional_survival``),
-    it is evaluated in the decomposed form
+    Events are cause codes :math:`d_i\in\{0,\dots,K\}`, 0 meaning right
+    censoring; a boolean indicator is read as a single cause. For batch size
+    N and observed times :math:`t_i`, the likelihood of the observed
+    (time, cause) pairs uses the subdensity :math:`f_k=h_kS` of the observed
+    cause, written in terms of the cause-specific hazards :math:`h_k` (mode
+    ``hazard``) and the all-cause survival :math:`S` (mode ``survival``):
 
     .. math::
 
         L=-\frac1N\sum_i\Bigl[
             [d_i>0]\,\ell\bigl(h_{d_i}(t_i)\bigr)
-            +w_i\sum_k\ell\bigl(S_k(t_i)\bigr)\Bigr],
+            +w_i\,\ell\bigl(S(t_i)\bigr)\Bigr],
         \qquad w_i=[d_i>0]+\alpha[d_i=0],
 
-    where only module-conditional functions appear, each inside its own logarithm: no
-    product of probabilities can underflow and no cumulative incidence
-    integral is computed. There is no separate ``"cif"`` target: the
-    likelihood of (time, cause) is the same however the model is
-    parametrized, and this is it. With a single cause every event is an
-    event of that cause, whatever its code, and the two targets agree up to
-    the hazard floor :math:`h=f/\max(S,\epsilon)`. For K > 1 the codes must
-    not exceed K; to avoid a per-batch device-to-host readback this is not
-    checked here but once by :meth:`survcraft.adapters.SurvivalPredictor.train`.
+    with :math:`\ell(p)=\log\max(p,10^{-12})` (:func:`safe_log`): a zero
+    or tiny probability is a large finite penalty with zero gradient, while
+    NaN or positive infinity give a non-finite loss that the divergence
+    policy reports. Empty groups contribute zero. No cumulative incidence
+    integral is computed.
 
-    Both targets use :math:`\ell(p)=\log\max(p,10^{-12})` (:func:`safe_log`):
-    a zero or tiny probability is a large finite penalty with zero gradient,
-    while NaN or positive infinity give a non-finite loss that the divergence
-    policy reports. Empty groups contribute zero.
+    With a single cause every event is an event of that cause, whatever its
+    code, and the likelihood is the usual :math:`e_i\log f_i+\alpha(1-e_i)\log S_i`
+    up to the hazard floor :math:`h=f/\max(S,\epsilon)` of modules without an
+    analytic hazard. For K > 1 the codes must not exceed K; to avoid a
+    per-batch device-to-host readback this is not checked here but once by
+    :meth:`survcraft.adapters.SurvivalPredictor.train`.
 
     Both paths evaluate each sample only at its own time, through per-sample
-    times (:func:`_evaluate_at_paired_times`): O(n) work for modules that support them,
-    an (n, n) matrix inside the others. For ``"all_cause"``, ``joint_call``
-    chooses between two calls (density, survival) and one joint
-    ``"survival_and_density"`` call; see :func:`_use_parallelized_standard_fll` for the
-    automatic rule.
+    times (:func:`_evaluate_at_paired_times`): O(n) work for modules that
+    support them, an (n, n) matrix inside the others.
     """
     # arguments shown in history_key when not at their defaults
-    objective_params = ("censoring_alpha", "target")
-    # the likelihood of (time, cause) does not depend on how it is computed:
-    # a "cif" target would be the same objective as "module_conditional"
-    targets = ("all_cause", "module_conditional")
+    objective_params = ("censoring_alpha",)
 
-    def __init__(self, censoring_alpha: float = 1.0, gpu_mode: bool = False, target: str = "module_conditional",
-                 joint_call="auto"):
+    def __init__(self, censoring_alpha: float = 1.0, gpu_mode: bool = False):
         r"""Initialize objective options and registered state.
 
         See Also
@@ -718,22 +548,13 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         # see deep survival machines paper for rationale (long tail bias)
         if censoring_alpha < 0:
             raise ValueError(f'censoring alpha must be non negative, got {censoring_alpha}')
-        if target not in self.targets:
-            raise ValueError(
-                f"target must be one of {list(self.targets)}, got {target!r}"
-                + ("; the likelihood of (time, cause) is the 'module_conditional' target" if target == "cif" else "")
-            )
         if not isinstance(gpu_mode, bool):
             raise ValueError(
                 f"gpu_mode must be True or False, got {gpu_mode!r}"
                 + ("; the legacy reference path (None) has been removed" if gpu_mode is None else "")
             )
-        if not (isinstance(joint_call, bool) or joint_call == "auto"):
-            raise ValueError(f'joint_call must be "auto", True or False, got {joint_call!r}')
         self.censoring_alpha = censoring_alpha
         self.gpu = gpu_mode
-        self.target = target
-        self.joint_call = joint_call
 
     def forward(self, model, x, events, times, *, check_divergence="raise"):
         r"""Compute the scalar objective defined by this loss.
@@ -743,14 +564,12 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")``
             following the prediction contract of survcraft.adapters.TorchModel,
-            supporting ``density`` and ``survival`` (``"all_cause"``) or
-            ``cs_hazard`` and ``module_conditional_survival`` (``"module_conditional"``).
+            supporting ``survival`` and ``hazard``.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
         events : torch.Tensor of bool or int, shape (n_samples,)
             Cause codes, 0 for right censoring and k >= 1 for cause k; a
-            boolean tensor is read as codes 0/1. For ``"all_cause"`` any
-            positive code is an event.
+            boolean tensor is read as codes 0/1.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -774,16 +593,8 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         FullLikelihoodLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        # booleans for "all_cause", int64 cause codes for "module_conditional"
-        events = check_survival_outcomes(events, times, self.target)
-
-        if self.target == "module_conditional":
-            likelihood = compute_competing_fll
-        else:
-            # resolved per call: attribute lookups only, no device work
-            joint = _use_parallelized_standard_fll(model, self.gpu) if self.joint_call == "auto" else self.joint_call
-            likelihood = compute_standard_fll_parallelized if joint else compute_standard_fll
-        return likelihood(model, x, events, times, self.gpu, self.censoring_alpha, check_divergence)
+        events = check_survival_outcomes(events, times)
+        return compute_fll(model, x, events, times, self.gpu, self.censoring_alpha, check_divergence)
 
 
 def compute_squared_loss(expected_times, events, times):
@@ -824,83 +635,52 @@ def compute_squared_loss(expected_times, events, times):
     return torch.mean(torch.square(deltas * weights))
 
 
-def build_classification_targets(target, pred_times, events, times, n_causes):
-    r"""Build informative masks and binary labels for a classification target.
+def build_classification_targets(failure, pred_times, events, times):
+    r"""Build predictions, informative masks and binary labels for classification.
 
     Parameters
     ----------
-    target : {"module_conditional", "cif", "all_cause"}
-        Classification target, see :class:`ClassificationLoss`.
+    failure : torch.Tensor, shape (n_samples, n_pred_times, n_causes)
+        Cumulative incidence functions :math:`F_k(u_j)` (``failure`` mode).
     pred_times : torch.Tensor, shape (n_pred_times,)
         Shared evaluation times.
-    events : torch.Tensor of bool or int64, shape (n_samples,)
-        Outcome encoding returned by :func:`check_survival_outcomes` for
-        ``target``: boolean indicators or cause codes (0 = censored).
+    events : torch.Tensor of int64, shape (n_samples,)
+        Cause codes, 0 meaning right censoring.
     times : torch.Tensor, shape (n_samples,)
         Observed times.
-    n_causes : int
-        Length K of the cause axis of the predictions; 1 for ``"all_cause"``
-        and for single-risk modules.
 
     Returns
     -------
-    mask : torch.Tensor of bool, shape (n_samples, n_pred_times, n_causes)
-        Informative (sample, time, cause) triples.
-    labels : torch.Tensor of bool, shape (n_samples, n_pred_times, n_causes)
-        Binary labels of the probability predicted for ``target``: event
-        occurred for ``"all_cause"`` and ``"cif"``, still event-free for
-        ``"module_conditional"``.
+    preds : torch.Tensor, shape (n_samples, n_pred_times)
+        Predicted probability that the outcome of sample i at :math:`u_j`
+        is its observed one: the all-cause failure :math:`\sum_kF_k=1-S`
+        while at risk, the CIF of the observed cause afterwards.
+    mask : torch.Tensor of bool, shape (n_samples, n_pred_times)
+        Informative (sample, time) pairs.
+    labels : torch.Tensor of bool, shape (n_samples, n_pred_times)
+        Binary labels: event occurred by :math:`u_j`.
 
     Notes
     -----
-    With :math:`d_i` the cause code of sample i, the masks and labels are
+    With :math:`d_i` the cause code of sample i,
 
     .. math::
 
-        \text{cif, all\_cause:}\quad
-        M_{ijk}=\mathbf{1}\{t_i>u_j\ \mathrm{or}\ d_i>0\},\quad
-        y_{ijk}=\mathbf{1}\{t_i\leq u_j\ \mathrm{and}\ d_i=k\},
+        p_{ij}=\begin{cases}\sum_kF_{ik}(u_j) & t_i>u_j\\
+                             F_{id_i}(u_j) & t_i\leq u_j\end{cases},\quad
+        M_{ij}=\mathbf{1}\{t_i>u_j\ \mathrm{or}\ d_i>0\},\quad
+        y_{ij}=\mathbf{1}\{t_i\leq u_j\}.
 
-        \text{module\_conditional:}\quad
-        M_{ijk}=\mathbf{1}\{t_i>u_j\ \mathrm{or}\ d_i=k\},\quad
-        y_{ijk}=\mathbf{1}\{t_i>u_j\}.
-
-    With ``n_causes == 1`` every event is an event of the only cause, so
-    integer codes are collapsed to the all-cause indicator. Codes larger
-    than ``n_causes`` are not detected (that would need a device-to-host
-    readback): they match no cause column. Results are broadcast views of
-    (n, T, 1) and (n, 1, K) tensors, built without host synchronization.
+    With a single cause every event is an event of that cause. Codes larger
+    than ``n_causes`` are not detected here (that would need a
+    device-to-host readback); see :func:`_select_cause`.
     """
-    # (n, T, 1): sample i is still event-free at u_j. Its complement
-    # t_i <= u_j means the outcome at u_j is known, unless i is censored.
-    at_risk = (times.unsqueeze(-1) > pred_times).unsqueeze(-1)
-
-    # (n, 1, K): one-hot encoding of the observed cause, code k -> column k-1;
-    # censored samples (code 0) match no column. A single cause absorbs every
-    # event, which also covers boolean indicators and the "all_cause" target.
-    if n_causes == 1:
-        cause = (events > 0).unsqueeze(-1)
-    else:
-        cause = events.unsqueeze(-1) == torch.arange(
-            1, n_causes + 1, device=events.device
-        )
-    cause = cause.unsqueeze(-2)
-
-    if target == "module_conditional":
-        # The module-conditional time of cause k is observed only after an event of cause
-        # k; an event of another cause censors it. S_k must be 1 while the
-        # sample is at risk and 0 after an event of cause k.
-        mask = at_risk | cause
-        labels = at_risk
-    else:
-        # "cif" / "all_cause": after any event the outcome is known for every
-        # cause. F_k(u_j) must be 1 after an event of cause k and 0 otherwise,
-        # including forever after an event of another cause.
-        mask = at_risk | (events > 0).view(-1, 1, 1)
-        labels = ~at_risk & cause
-
-    shape = (len(times), len(pred_times), n_causes)
-    return mask.expand(shape), labels.expand(shape)
+    # (n, T): sample i is still event-free at u_j; otherwise its outcome at
+    # u_j is known, unless it is censored
+    at_risk = times.unsqueeze(-1) > pred_times
+    mask = at_risk | (events > 0).unsqueeze(-1)
+    preds = torch.where(at_risk, failure.sum(dim=-1), _select_cause(failure, events))
+    return preds, mask, ~at_risk
 
 
 class ClassificationLoss(BaseSurvivalLoss):
@@ -913,93 +693,54 @@ class ClassificationLoss(BaseSurvivalLoss):
         mean reduction when False. These paths are intended for GPU and CPU
         respectively, but either can run on either device. Selection is
         explicit, independent of the input device.
-    target : {"module_conditional", "cif", "all_cause"}, default="module_conditional"
-        Classified probability. ``"module_conditional"`` uses the module-conditional survivals
-        :math:`S_k` produced by each cause-specific module (mode
-        ``module_conditional_survival``), ``"cif"`` the cumulative incidence functions
-        :math:`F_k` (mode ``cif``), and ``"all_cause"`` the all-cause failure
-        probability :math:`F` (mode ``failure``), collapsing causes into a
-        single event.
 
     Attributes
     ----------
     gpu : bool
         Selected reduction path, initialized from gpu_mode.
-    target : str
-        Selected classification target.
-
-    Raises
-    ------
-    ValueError
-        If target is unknown.
 
     Notes
     -----
     Events are cause codes :math:`d_i\in\{0,\dots,K\}`, 0 meaning right
     censoring; a boolean indicator is read as a single cause (codes 0/1).
-    For evaluation times :math:`u_j` and causes :math:`k`, predictions,
-    informative masks and binary labels are
+    The model is evaluated once, in mode ``failure`` (the cumulative
+    incidence functions :math:`F_k`), at evaluation times :math:`u_j`. Each
+    (sample, time) pair classifies whether an event occurred by :math:`u_j`
+    (see :func:`build_classification_targets`): while sample i is at risk,
+    the prediction is the all-cause failure :math:`1-S_i(u_j)=\sum_kF_{ik}(u_j)`
+    with label 0; after its event of cause k it is :math:`F_{ik}(u_j)` with
+    label 1; after its censoring the pair is omitted. For the squared error
+    this gives :math:`(1-S_i(u_j))^2` and :math:`(1-F_{ik}(u_j))^2`. With a
+    single cause it is the usual all-cause classification of :math:`F`. No
+    IPCW correction is applied.
 
-    .. math::
+    For :class:`survcraft.survival_modules.CompetingRisksSurvivalModule`
+    ``failure`` requires a numerical integration.
 
-        \text{cif, all\_cause:}\quad p_{ijk}=F_{ik}(u_j),\quad
-        M_{ijk}=\mathbf{1}\{t_i>u_j\ \mathrm{or}\ d_i>0\},\quad
-        y_{ijk}=\mathbf{1}\{t_i\leq u_j\ \mathrm{and}\ d_i=k\},
-
-        \text{module\_conditional:}\quad p_{ijk}=S_{ik}(u_j),\quad
-        M_{ijk}=\mathbf{1}\{t_i>u_j\ \mathrm{or}\ d_i=k\},\quad
-        y_{ijk}=\mathbf{1}\{t_i>u_j\},
-
-    with :math:`K=1` and :math:`F_{i1}=F_i` for ``"all_cause"``. Under
-    ``"cif"`` an event of another cause is informative with label 0, as the
-    CIF of cause k will never reach that sample. Under ``"module_conditional"`` a sample
-    at risk contributes for every cause, while after an event of cause k
-    only :math:`S_k` is informative: the module-conditional times of the other causes
-    are censored by that event. Censoring at or before an evaluation time
-    is omitted for every target, and no IPCW correction is applied.
-
-    ``"module_conditional"`` is evaluated in closed form, while ``"cif"`` requires the
-    numerical integration of
-    :class:`survcraft.survival_modules.CompetingRisksSurvivalModule`. Module-conditional
-    survivals are identifiable only under the independence assumption of
-    that model. With a single-cause model the three targets coincide up to
-    rounding: ``cif`` equals ``failure`` and the module-conditional labels and survival
-    are complements of the failure ones, under which the squared error and
-    the binary cross entropy are invariant.
-
-    The reduction is a mean over all informative (sample, time, cause)
-    triples, not an average of per-time or per-cause means. An empty mask
-    can produce NaN.
+    The reduction is a mean over all informative (sample, time) pairs, not
+    an average of per-time means. An empty mask can produce NaN.
 
     Event codes must not exceed the number of model causes K. This is not
     checked here, since it needs a device-to-host readback per batch, but
-    once on the CPU by :meth:`survcraft.adapters.SurvivalPredictor.train`;
-    out-of-range codes are otherwise treated as uninformative under
-    ``"module_conditional"`` and as events of no cause under ``"cif"``.
+    once on the CPU by :meth:`survcraft.adapters.SurvivalPredictor.train`.
 
-    With gpu_mode=True, predictions and labels keep their full (n, T, K)
-    shape during reduction; excluded predictions are replaced with safe
-    values before evaluating the criterion. With gpu_mode=False, informative
-    triples are selected by boolean indexing. Both
-    paths use labels with the prediction dtype and compute the same
-    objective up to floating-point rounding. Neither repairs invalid
-    upstream gradients. Grid selection can still synchronize CUDA even in
-    the masked path.
+    With gpu_mode=True, predictions and labels keep their full (n, T) shape
+    during reduction; excluded predictions are replaced with safe values
+    before evaluating the criterion. With gpu_mode=False, informative pairs
+    are selected by boolean indexing. Both paths use labels with the
+    prediction dtype and compute the same objective up to floating-point
+    rounding. Neither repairs invalid upstream gradients. Grid selection can
+    still synchronize CUDA even in the masked path.
 
     Subclasses select times with get_times and a classification criterion
     with get_classification_loss. The indexed path requires a scalar mean;
-    the masked path requires reduction="none" and one loss per triple.
+    the masked path requires reduction="none" and one loss per pair.
     """
-    # arguments shown in history_key when not at their defaults
-    objective_params = ("target",)
 
-    def __init__(self, gpu_mode: bool = False, target: str = "module_conditional"):
-        r"""Initialize the reduction path and target; see ClassificationLoss."""
+    def __init__(self, gpu_mode: bool = False):
+        r"""Initialize the reduction path; see ClassificationLoss."""
         super().__init__()
-        if target not in TARGET_MODES:
-            raise ValueError(f"target must be one of {sorted(TARGET_MODES)}, got {target!r}")
         self.gpu = gpu_mode
-        self.target = target
 
     @abc.abstractmethod
     def get_times(self, event: torch.BoolTensor, time: Tensor) -> Tensor:
@@ -1008,7 +749,7 @@ class ClassificationLoss(BaseSurvivalLoss):
         Parameters
         ----------
         event : torch.Tensor of bool, shape (n_samples,)
-            All-cause observed-event indicators, for every target.
+            All-cause observed-event indicators.
         time : torch.Tensor, shape (n_samples,)
             Observed event or censoring times.
 
@@ -1039,15 +780,14 @@ class ClassificationLoss(BaseSurvivalLoss):
         Parameters
         ----------
         model : torch.nn.Module
-            Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-            contract of survcraft.adapters.TorchModel, supporting the mode
-            required by the target (``module_conditional_survival``, ``cif`` or ``failure``).
+            Callable ``model(mode, x, times=None, *, check_divergence="raise")``
+            following the prediction contract of survcraft.adapters.TorchModel,
+            supporting the ``failure`` mode.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
         events : torch.Tensor of bool or int, shape (n_samples,)
             Cause codes, 0 for right censoring and k >= 1 for cause k; a
-            boolean tensor is read as codes 0/1. For ``"all_cause"`` any
-            positive code is an event.
+            boolean tensor is read as codes 0/1.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -1071,36 +811,24 @@ class ClassificationLoss(BaseSurvivalLoss):
         ClassificationLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        # validate outcomes: booleans for "all_cause", int64 cause codes otherwise
-        events = check_survival_outcomes(events, times, self.target)
-        # the evaluation grid always depends on events of any cause
-        observed = events if events.dtype is torch.bool else events > 0
+        events = check_survival_outcomes(events, times)
+        # the evaluation grid depends on events of any cause
+        pred_times = self.get_times(events > 0, times)
 
-        # get predictions at appropriate times
-        pred_times = self.get_times(observed, times)
-
-        preds = model(TARGET_MODES[self.target], x, pred_times, check_divergence=check_divergence)
-        if preds.ndim == 2:
-            # "failure" has no cause axis: add one of length 1, so that every
-            # target shares the (n, T, K) layout below
-            preds = preds.unsqueeze(-1)
-        n_causes = preds.shape[-1]
+        failure = model("failure", x, pred_times, check_divergence=check_divergence)
+        preds, mask, y = build_classification_targets(failure, pred_times, events, times)
 
         if self.gpu:
-            # Keep masks on-device instead of extracting variable-length triples.
-            mask, y = build_classification_targets(self.target, pred_times, events, times, n_causes)
-
+            # Keep masks on-device instead of extracting variable-length pairs.
             # Mask before the criterion: NaNs and invalid BCE probabilities in
-            # excluded triples must never enter its forward/backward calculation.
+            # excluded pairs must never enter its forward/backward calculation.
             safe_preds = preds.masked_fill(~mask, 0.5)
             pair_losses = self.get_classification_loss()(
                 safe_preds, y.to(preds.dtype), reduction="none")
             return pair_losses.masked_fill(~mask, 0.0).sum() / mask.sum()
-        else:
-            # informative triples and their binary outcomes
-            mask, y = build_classification_targets(self.target, pred_times, events, times, n_causes)
+        # informative pairs and their binary outcomes
+        return self.get_classification_loss()(preds[mask], y[mask].to(preds.dtype))
 
-            return self.get_classification_loss()(preds[mask], y[mask].to(preds.dtype))
 
 class ClassificationBatchTimesLoss(ClassificationLoss):
     r"""Select a capped evaluation grid from batch outcomes.
@@ -1118,7 +846,7 @@ class ClassificationBatchTimesLoss(ClassificationLoss):
     random_sampling : bool, default=False
         Randomly permute candidates before truncation when the count exceeds
         max_times. Uses the global PyTorch RNG on the time tensor's device.
-    gpu_mode, target
+    gpu_mode
         See :class:`ClassificationLoss`.
 
     Notes
@@ -1131,16 +859,16 @@ class ClassificationBatchTimesLoss(ClassificationLoss):
     grid selection uses no data-dependent host readback.
     """
     # arguments shown in history_key when not at their defaults
-    objective_params = ("max_times", "only_event_times", "unique_times", "random_sampling", "target")
+    objective_params = ("max_times", "only_event_times", "unique_times", "random_sampling")
 
-    def __init__(self, max_times=100, only_event_times=True, unique_times=False, random_sampling=False, *, gpu_mode=False, target="module_conditional"):
+    def __init__(self, max_times=100, only_event_times=True, unique_times=False, random_sampling=False, *, gpu_mode=False):
         r"""Initialize objective options and registered state.
 
         See Also
         --------
         ClassificationBatchTimesLoss : Constructor parameters and objective definition.
         """
-        super().__init__(gpu_mode=gpu_mode, target=target)
+        super().__init__(gpu_mode=gpu_mode)
         self.max_times = max_times
         self.only_event_times = only_event_times
         self.unique_times = unique_times
@@ -1186,7 +914,7 @@ class ClassificationFixedTimesLoss(ClassificationLoss):
     times : torch.Tensor, shape (n_pred_times,), optional
         Shared evaluation times on the model device. A real tensor is
         required for evaluation despite the constructor default None.
-    gpu_mode, target
+    gpu_mode
         See :class:`ClassificationLoss`.
 
     Attributes
@@ -1199,16 +927,16 @@ class ClassificationFixedTimesLoss(ClassificationLoss):
     Abstract: subclasses supply get_classification_loss.
     """
     # arguments shown in history_key when not at their defaults
-    objective_params = ("times", "target")
+    objective_params = ("times",)
 
-    def __init__(self, times=None, *, gpu_mode=False, target="module_conditional"):
+    def __init__(self, times=None, *, gpu_mode=False):
         r"""Initialize objective options and registered state.
 
         See Also
         --------
         ClassificationFixedTimesLoss : Constructor parameters and objective definition.
         """
-        super().__init__(gpu_mode=gpu_mode, target=target)
+        super().__init__(gpu_mode=gpu_mode)
         self.times = times
 
     def get_times(self, events, times):
@@ -1236,7 +964,7 @@ class BrierBatchTimesLoss(ClassificationBatchTimesLoss):
 
     Notes
     -----
-    Computes :math:`L=\sum_{ijk}M_{ijk}(p_{ijk}-y_{ijk})^2/\sum_{ijk}M_{ijk}`.
+    Computes :math:`L=\sum_{ij}M_{ij}(p_{ij}-y_{ij})^2/\sum_{ij}M_{ij}`.
     """
     @staticmethod
     def get_classification_loss():
@@ -1261,12 +989,11 @@ class BCEBatchTimesLoss(ClassificationBatchTimesLoss):
 
     .. math::
 
-        L=-\frac{\sum_{ijk}M_{ijk}[y_{ijk}\log p_{ijk}
-           +(1-y_{ijk})\log(1-p_{ijk})]}{\sum_{ijk}M_{ijk}}.
+        L=-\frac{\sum_{ij}M_{ij}[y_{ij}\log p_{ij}
+           +(1-y_{ij})\log(1-p_{ij})]}{\sum_{ij}M_{ij}}.
 
-    With ``"module_conditional"`` the logarithms act on :math:`S_k` (label 1 while at
-    risk) and on :math:`1-S_k` (label 0 after an event of cause k).
-    PyTorch binary_cross_entropy clamps log terms to at least -100.
+    The logarithms act on :math:`S` while at risk and on :math:`F_k` after
+    an event of cause k. PyTorch binary_cross_entropy clamps log terms to at least -100.
     """
     @staticmethod
     def get_classification_loss():
@@ -1285,10 +1012,7 @@ class BrierLoss(BrierBatchTimesLoss):
 
     Parameters
     ----------
-    target : {"all_cause", "module_conditional", "cif"}, default="all_cause"
-        Classified probability; see :class:`ClassificationLoss`. Unlike
-        the parent classes, the default is ``"all_cause"``.
-    gpu_mode
+    gpu_mode : bool, default=False
         See :class:`ClassificationLoss`.
 
     Notes
@@ -1296,28 +1020,27 @@ class BrierLoss(BrierBatchTimesLoss):
     Shortcut for ``BrierBatchTimesLoss(max_times=None, unique_times=True)``:
     evaluation times are all unique event times of any cause, or all unique
     observed times when no events occur, without truncation or sampling.
-    With ``target="module_conditional"`` a sample contributes at time :math:`u_j`
+    A sample contributes at time :math:`u_j`
 
     .. math::
 
-        \sum_k\bigl(1-S_{ik}(u_j)\bigr)^2\ \text{if}\ t_i>u_j,\qquad
-        S_{id_i}(u_j)^2\ \text{if}\ t_i\leq u_j\ \text{and}\ d_i>0,
+        \bigl(1-S_i(u_j)\bigr)^2\ \text{if}\ t_i>u_j,\qquad
+        \bigl(1-F_{id_i}(u_j)\bigr)^2\ \text{if}\ t_i\leq u_j\ \text{and}\ d_i>0,
 
     and nothing after censoring.
 
     See Also
     --------
     BrierBatchTimesLoss : Configurable batch time selection.
-    FullLikelihoodLoss : Likelihood, with the same targets.
     """
-    # arguments shown in history_key when not at their defaults
-    objective_params = ("target",)
+    # no objective arguments
+    objective_params = ()
 
-    def __init__(self, target="all_cause", *, gpu_mode=False):
+    def __init__(self, *, gpu_mode=False):
         r"""Initialize objective options; see BrierLoss."""
         # all unique event times, without cap or sampling
         super().__init__(max_times=None, only_event_times=True, unique_times=True,
-                         random_sampling=False, gpu_mode=gpu_mode, target=target)
+                         random_sampling=False, gpu_mode=gpu_mode)
 
 
 class SquaredLoss(BaseSurvivalLoss):
@@ -1348,8 +1071,8 @@ class SquaredLoss(BaseSurvivalLoss):
             contract of survcraft.adapters.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
-        events : torch.Tensor of bool, shape (n_samples,)
-            True for an observed event, False for right censoring.
+        events : torch.Tensor of bool or int, shape (n_samples,)
+            Observed-event indicators or cause codes; any cause is an event.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -1364,7 +1087,7 @@ class SquaredLoss(BaseSurvivalLoss):
         Raises
         ------
         TypeError
-            If event indicators are not boolean.
+            If events are neither boolean nor integer.
         ValueError
             If outcome shapes are invalid.
 
@@ -1373,9 +1096,36 @@ class SquaredLoss(BaseSurvivalLoss):
         SquaredLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
+        events = check_survival_outcomes(events, times) > 0  # any cause is an event
         preds = model("expected_time", x, check_divergence=check_divergence)
         return compute_squared_loss(preds, events, times)
+
+
+def _event_cause_hazards(model, x, event_times, event_codes, **kwargs):
+    r"""Evaluate each sample's hazard of the cause of each event, at its time.
+
+    Parameters
+    ----------
+    model : callable
+        Model following the prediction contract of survcraft.adapters.TorchModel.
+    x : torch.Tensor, shape (n_samples, n_features)
+        Feature matrix.
+    event_times : torch.Tensor, shape (n_events,)
+        Times of the events.
+    event_codes : torch.Tensor of int64 or bool, shape (n_events,)
+        Cause codes of the events (booleans read as cause 1).
+    **kwargs
+        Forwarded to the model, e.g. check_divergence.
+
+    Returns
+    -------
+    torch.Tensor, shape (n_samples, n_events)
+        Entry (j, e) is :math:`h_{d_e}(t_e\mid x_j)`, the hazard of sample j
+        for the cause of event e.
+    """
+    hazard = model("hazard", x, event_times, **kwargs)  # (n, E, K)
+    # select along the event axis: (E, n, K) -> (E, n) -> (n, E)
+    return _select_cause(hazard.transpose(0, 1), event_codes.long()).transpose(0, 1)
 
 
 def compute_partial_likelihood_iter(model, x, events, times):
@@ -1406,9 +1156,8 @@ def compute_partial_likelihood_iter(model, x, events, times):
     Includes singleton risk sets. May return the Python value -0.0 when
     there are no events; does not enforce the scalar tensor contract.
     """
-    hazards = model(
-        "hazard", x, times
-    )  # inefficient, computing hazard also for censoring times and multiple times for repeated event times
+    # inefficient, computing hazard also for censoring times and multiple times for repeated event times
+    hazards = _event_cause_hazards(model, x, times, events)
 
     acc = 0.0
     for i, t in enumerate(times):
@@ -1450,7 +1199,7 @@ def compute_partial_likelihood_vec(model, x, event, time, epsilon):
     risk_sets = time.unsqueeze(-1) >= event_time
     # remove eventual risk set with 1 element, since if the hazard is zero then the likelihood is nan
     keep = risk_sets.sum(dim=0) > 1
-    hazard = model("hazard", x, event_time)
+    hazard = _event_cause_hazards(model, x, event_time, event[event])
     top = torch.diag(hazard[event])[keep]
     bot = torch.sum(hazard * risk_sets, dim=-2)[keep]
     lh = top / (bot + epsilon)
@@ -1488,7 +1237,7 @@ def safe_log(x, epsilon=1e-12):
 
 
 def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_divergence="raise"):
-    r"""Compute a stable summed hazard partial likelihood.
+    r"""Compute a stable summed cause-specific hazard partial likelihood.
 
     Parameters
     ----------
@@ -1497,8 +1246,8 @@ def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_di
         contract of survcraft.adapters.TorchModel.
     x : torch.Tensor, shape (n_samples, n_features)
         Floating feature matrix on the model device.
-    event : torch.Tensor of bool, shape (n_samples,)
-        True for an observed event, False for right censoring.
+    event : torch.Tensor of int64 or bool, shape (n_samples,)
+        Cause codes, 0 for right censoring (booleans read as codes 0/1).
     time : torch.Tensor, shape (n_samples,)
         Finite nonnegative event or censoring times on the model device.
     epsilon : float or torch.Tensor
@@ -1511,29 +1260,19 @@ def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_di
 
     Notes
     -----
-    For each event i, the risk set is R(ti) = {j : tj >= ti}.
-    The implemented time-dependent hazard partial likelihood is
-
-    .. math::
-
-        L=-\sum_{i:e_i=1}\left[\log\max(h_i(t_i),\epsilon)
-           -\log\sum_{j\in R(t_i)}\max(h_j(t_i),\epsilon)\right].
-
-    Uses logsumexp for denominators. Tied events share the same full risk
-    set (a Breslow-style product); there is no Efron correction. This is a
-    sum over events, not a mean, and uses batch risk sets during training.
-    Event-free batches return a device-local scalar zero without gradients;
-    non-finite log terms are replaced by zero.
+    See :class:`PartialLikelihoodLoss`.
     """
-    if not event.any():
+    observed = event > 0
+    if not observed.any():
         return torch.zeros((), dtype=time.dtype, device=time.device)
 
-    event_times = time[event]
-    hazard = model("hazard", x, event_times, check_divergence=check_divergence)
+    event_times = time[observed]
+    # (n, E): hazard of every sample for the cause of each event
+    hazard = _event_cause_hazards(model, x, event_times, event[observed], check_divergence=check_divergence)
     risk_sets = time.unsqueeze(-1) >= event_times
     log_hazard = safe_log(hazard, epsilon)
 
-    top = torch.diag(log_hazard[event])
+    top = torch.diag(log_hazard[observed])
     masked_log_hazard = log_hazard.masked_fill(~risk_sets, float("-inf"))
     bot = torch.logsumexp(masked_log_hazard, dim=0)
     log_lh = top - bot
@@ -1576,7 +1315,7 @@ def compute_partial_likelihood_sorted(model, x, event, time, epsilon):
     and has no event-free guard.
     """
     idx = torch.argsort(-time)
-    log_hazard = safe_log(model("hazard", x, time), epsilon)
+    log_hazard = safe_log(_event_cause_hazards(model, x, time, event), epsilon)
 
     event = event[idx]
     log_hazard = log_hazard[idx]
@@ -1601,13 +1340,19 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
 
     Notes
     -----
-    For each event i, the risk set is R(ti) = {j : tj >= ti}.
-    The implemented time-dependent hazard partial likelihood is
+    For each event i, of cause :math:`d_i`, the risk set is
+    R(ti) = {j : tj >= ti}. With cause-specific hazards :math:`h_{jk}`, the
+    implemented time-dependent cause-specific hazard partial likelihood is
 
     .. math::
 
-        L=-\sum_{i:e_i=1}\left[\log\max(h_i(t_i),\epsilon)
-           -\log\sum_{j\in R(t_i)}\max(h_j(t_i),\epsilon)\right].
+        L=-\sum_{i:d_i>0}\left[\log\max(h_{id_i}(t_i),\epsilon)
+           -\log\sum_{j\in R(t_i)}\max(h_{jd_i}(t_i),\epsilon)\right].
+
+    Samples with an event of another cause stay in the risk set until their
+    event time, as in the usual cause-specific Cox model. With a single
+    cause this is the all-cause partial likelihood; events are boolean
+    indicators or cause codes (0 for right censoring).
 
     Uses logsumexp for denominators. Tied events share the same full risk
     set (a Breslow-style product); there is no Efron correction. This is a
@@ -1641,8 +1386,9 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
             contract of survcraft.adapters.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
-        events : torch.Tensor of bool, shape (n_samples,)
-            True for an observed event, False for right censoring.
+        events : torch.Tensor of bool or int, shape (n_samples,)
+            Cause codes, 0 for right censoring and k >= 1 for cause k; a
+            boolean tensor is read as codes 0/1.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -1657,7 +1403,7 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
         Raises
         ------
         TypeError
-            If event indicators are not boolean.
+            If events are neither boolean nor integer.
         ValueError
             If outcome shapes are invalid.
 
@@ -1666,5 +1412,5 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
         PartialLikelihoodLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
+        events = check_survival_outcomes(events, times)
         return compute_partial_likelihood_vec_safe(model, x, events, times, epsilon=self.epsilon, check_divergence=check_divergence)

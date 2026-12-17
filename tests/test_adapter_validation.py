@@ -125,6 +125,8 @@ def test_two_component_mixture_matches_weighted_baselines(sequence_class):
         first = baseline(mode, first_raw, t)
         second = baseline(mode, second_raw, t)
         w = weights if t is None else weights.unsqueeze(-1)
+        if mode in sm.CAUSE_MODES:
+            w = w.unsqueeze(-1)  # unit cause axis of single-risk modules
         expected = w[:, 0] * first + w[:, 1] * second
         torch.testing.assert_close(mixture(mode, mixture_raw, t), expected)
     mixture("survival", mixture_raw, times).sum().backward()
@@ -282,4 +284,4 @@ def test_divergence_report_with_per_sample_times():
     preds = torch.ones(3, 2, 2)  # per-sample times with a cause axis
     preds[1, 0, 1] = float("nan")
     with pytest.raises(ValueError, match=r"for 1 samples at 1 times \(1.5\)"):
-        model._check_tensor(preds, "cs_hazard", times=times, check_divergence="raise")
+        model._check_tensor(preds, "hazard", times=times, check_divergence="raise")

@@ -8,7 +8,7 @@ from survcraft import adapters as ad, loss_modules as lm, survival_modules as sm
 @pytest.mark.parametrize("policy", ad.check_divergence_values)
 @pytest.mark.parametrize("loss", [
     lm.FullLikelihoodLoss(), lm.FullLikelihoodLoss(gpu_mode=True),
-    lm.FullLikelihoodLoss(target="module_conditional"), lm.BrierLoss(), lm.SquaredLoss(),
+    lm.BrierLoss(gpu_mode=True), lm.BrierLoss(), lm.SquaredLoss(),
     lm.PartialLikelihoodLoss(), lm.BrierBatchTimesLoss(), lm.BCEBatchTimesLoss(),
     lm.BrierLoss() + lm.SquaredLoss(),
 ])
