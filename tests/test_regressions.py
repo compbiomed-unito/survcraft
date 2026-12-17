@@ -64,3 +64,15 @@ def test_squared_loss_supports_aft_predictor(whas500_data):
     expected_time = predictor.predict("expected_time", whas500_data["X_test"])
     assert expected_time.shape == (len(whas500_data["X_test"]),)
     assert np.isfinite(expected_time).all()
+
+
+def test_main_lists_abstract_and_concrete_classes(capsys):
+    import runpy
+
+    runpy.run_module("survcraft", run_name="__main__")
+    out = capsys.readouterr().out
+
+    assert "DerivedSurvivalAdapter (abstract)" in out
+    assert "WeibullSurvivalAdapter (concrete)" in out
+    assert "FeedForwardNet (concrete)" in out
+    assert "BaseInputModule" not in out

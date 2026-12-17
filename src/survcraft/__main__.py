@@ -11,7 +11,6 @@ from . import adapters
 from . import survival_modules
 from . import loss_modules
 from . import input_modules
-import torch
 import inspect
 
 from .util import get_subclasses_in_module
@@ -19,7 +18,7 @@ from .util import get_subclasses_in_module
 stuff = [
     ('Input adapters', adapters, adapters.BaseInputAdapter),
     ('Survival adapters', adapters, adapters.BaseSurvivalAdapter),
-    ('Input modules', input_modules, torch.nn.Module), # FIXME no superclass
+    ('Input modules', input_modules, input_modules.BaseInputModule),
     ('Survival modules', survival_modules, survival_modules.BaseSurvivalModule),
     ('Loss modules', loss_modules, loss_modules.BaseSurvivalLoss),
 ]
@@ -29,7 +28,7 @@ print("")
 
 for desc, module, base_class in stuff:
     print(f'{desc}:')
-    classes = get_subclasses_in_module(module, base_class, include_abstract=True)
+    classes = list(get_subclasses_in_module(module, base_class, include_abstract=True))
     for cls in classes:
         #if module == base_class:
         #    'base'

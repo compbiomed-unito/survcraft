@@ -6,7 +6,7 @@ import torch
 import inspect
 from . import adapters, loss_modules, survival_modules#, input_modules
 
-def get_subclasses_in_module(module, base_class):
+def get_subclasses_in_module(module, base_class, include_abstract=False):
     r"""Find locally defined subclasses of a supplied base class.
 
     Parameters
@@ -15,6 +15,8 @@ def get_subclasses_in_module(module, base_class):
         Python module to inspect.
     base_class : type
         Parent class to match; the parent itself is excluded.
+    include_abstract : bool, default=False
+        Also yield classes marked abstract by inspect.isabstract.
 
     Returns
     -------
@@ -23,14 +25,14 @@ def get_subclasses_in_module(module, base_class):
 
     Notes
     -----
-    Abstract classes and classes imported from another module are excluded. 
-    Inherited stubs do not make a class abstract unless the Python ABC 
-    machinery marks it so.
+    Classes imported from another module are excluded, and so are abstract
+    classes unless include_abstract is True. Inherited stubs do not make a
+    class abstract unless the Python ABC machinery marks it so.
     """
 
     for _, obj in inspect.getmembers(module, inspect.isclass):
         if obj.__module__ == module.__name__ and issubclass(obj, base_class) and obj is not base_class:
-            if not inspect.isabstract(obj):
+            if include_abstract or not inspect.isabstract(obj):
                 yield obj
 
 def get_input_adapters(include_simulation=False):
