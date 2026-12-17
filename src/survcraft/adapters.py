@@ -1377,7 +1377,7 @@ class SurvivalEstimator(BaseEstimator):
 
         Parameters
         ----------
-        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'expected_time', 'median_time', 'risk', 'params'}
+        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'log_failure', 'log_survival', 'log_density', 'log_hazard', 'expected_time', 'median_time', 'risk', 'params'}
             Distribution quantity to evaluate; see :class:`SurvivalEstimator`.
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following the shared estimator contract.
@@ -1393,8 +1393,8 @@ class SurvivalEstimator(BaseEstimator):
             arrays ``(n_samples, group_width)`` for ``params``. For models with
             K > 1 causes, ``failure`` (the cumulative incidence functions),
             ``density`` (subdensities) and ``hazard`` (cause-specific hazards)
-            have a trailing axis of length K, while ``survival`` is the
-            all-cause survival. ``survival_and_density`` returns the tuple
+            have a trailing axis of length K, as do their log modes, while
+            ``survival`` and ``log_survival`` are all-cause. ``survival_and_density`` returns the tuple
             (survival, density, hazard).
 
         Raises
@@ -2157,7 +2157,7 @@ class SurvivalSimulator(SurvivalEstimator):
 
         Parameters
         ----------
-        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'expected_time', 'median_time', 'risk', 'params'}
+        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'log_failure', 'log_survival', 'log_density', 'log_hazard', 'expected_time', 'median_time', 'risk', 'params'}
             Distribution quantity to evaluate; see :class:`SurvivalEstimator`.
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following the shared estimator contract.
@@ -2173,8 +2173,8 @@ class SurvivalSimulator(SurvivalEstimator):
             arrays ``(n_samples, group_width)`` for ``params``. For models with
             K > 1 causes, ``failure`` (the cumulative incidence functions),
             ``density`` (subdensities) and ``hazard`` (cause-specific hazards)
-            have a trailing axis of length K, while ``survival`` is the
-            all-cause survival. ``survival_and_density`` returns the tuple
+            have a trailing axis of length K, as do their log modes, while
+            ``survival`` and ``log_survival`` are all-cause. ``survival_and_density`` returns the tuple
             (survival, density, hazard).
 
         Notes

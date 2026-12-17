@@ -52,6 +52,37 @@ def test_single_risk_modules_are_one_cause_models():
     assert module("survival", raw, times).shape == (6, 3)
 
 
+def test_log_modes_are_logarithms_of_competing_modes():
+    torch.manual_seed(3)
+    module = competing_module().double()
+    raw = random_raw(module, dtype=torch.float64)
+    times = torch.tensor([0.3, 1.0, 2.5, 4.0], dtype=torch.float64)
+    for mode in ["failure", "survival", "density", "hazard"]:
+        plain = module(mode, raw, times)
+        log = module("log_" + mode, raw, times)
+        assert log.shape == plain.shape
+        torch.testing.assert_close(torch.exp(log), plain)
+    # all-cause log survival is the sum of the cause modules' log survivals
+    torch.testing.assert_close(module("log_survival", raw, times),
+                               cause_module_outputs(module, "log_survival", raw, times).sum(-1))
+    assert torch.all(module("log_survival", raw, times) <= 0)
+    assert torch.all(module("log_failure", raw, times) <= 0)
+
+
+def test_log_modes_use_the_log_overrides_of_the_cause_modules(monkeypatch):
+    # a cause module's own log_hazard reaches the competing log hazard and log subdensity
+    monkeypatch.setattr(sm.LogNormalSurvivalModule, "log_hazard",
+                        lambda self, p, t: torch.full(p["log_mean"].shape[:1] + t.shape[-1:], 7.0, dtype=t.dtype))
+    module = competing_module()
+    raw = random_raw(module)
+    times = torch.tensor([0.5, 1.0])
+    log_hazard = module("log_hazard", raw, times)
+    assert torch.all(log_hazard[..., 1] == 7.0)
+    torch.testing.assert_close(module("log_density", raw, times)[..., 1], 7.0 + module("log_survival", raw, times))
+    # the plain hazard does not go through the log override
+    assert not torch.allclose(module("hazard", raw, times)[..., 1], torch.exp(torch.tensor(7.0)))
+
+
 def test_competing_identities():
     module = competing_module()
     raw = random_raw(module)
@@ -383,7 +414,7 @@ def test_history_keys_describe_non_default_objective_arguments():
     assert lm.BrierLoss(gpu_mode=True).history_key() == "BrierLoss"  # same value, same key
     assert lm.BrierBatchTimesLoss(max_times=8).history_key() == "BrierBatchTimesLoss(max_times=8)"
     assert lm.FullLikelihoodLoss(0.5).history_key() == "FullLikelihoodLoss(censoring_alpha=0.5)"
-    assert lm.PartialLikelihoodLoss().history_key() == "PartialLikelihoodLoss"  # float32 buffer at default
+    assert lm.PartialLikelihoodLoss().history_key() == "PartialLikelihoodLoss"
     combination = lm.FullLikelihoodLoss() + 0.1 * lm.BrierBatchTimesLoss(max_times=8)
     assert combination.history_key() == "1 * FullLikelihoodLoss + 0.1 * BrierBatchTimesLoss(max_times=8)"
 

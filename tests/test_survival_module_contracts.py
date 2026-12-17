@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -5,7 +7,10 @@ from survcraft import survival_modules as sm
 from survcraft.util import get_subclasses_in_module
 
 
-TIME_MODES = ("failure", "survival", "density", "hazard")
+TIME_MODES = (
+    "failure", "survival", "density", "hazard",
+    "log_failure", "log_survival", "log_density", "log_hazard",
+)
 FIXED_MODES = ("expected_time", "median_time", "risk")
 SCALAR_TIME = torch.tensor(0.5, dtype=torch.float32)
 VECTOR_TIMES = torch.tensor([0.25, 0.5, 1.0], dtype=torch.float32)
@@ -202,9 +207,49 @@ def test_forward_adds_the_unit_cause_axis_of_single_risk_modules(module_cls):
         native = module._evaluate(mode, raw, VECTOR_TIMES)
         if module.n_causes == 1 and mode in sm.CAUSE_MODES:
             assert native.shape == (3, len(VECTOR_TIMES))
-            torch.testing.assert_close(module(mode, raw, VECTOR_TIMES), native.unsqueeze(-1))
+            torch.testing.assert_close(module(mode, raw, VECTOR_TIMES), native.unsqueeze(-1), equal_nan=True)
         else:
-            torch.testing.assert_close(module(mode, raw, VECTOR_TIMES), native)
+            torch.testing.assert_close(module(mode, raw, VECTOR_TIMES), native, equal_nan=True)
+
+
+def overrides(module, name):
+    return getattr(type(module), name) is not getattr(sm.BaseSurvivalModule, name)
+
+
+@pytest.mark.parametrize("module_cls", MANUAL_MODULE_CLASSES, ids=module_id)
+def test_log_modes_are_logarithms_of_their_modes(module_cls):
+    # log modes match their modes above the floor; the defaults are the floored
+    # logs, and the default log hazard is the log of an analytic hazard, else log f - log S
+    module = build_module(module_cls).double()
+    torch.manual_seed(2)
+    raw = torch.randn(4, module.get_param_number(), dtype=torch.float64) * 0.5
+    for times in (VECTOR_TIMES.double(), PER_SAMPLE_TIMES):
+        for mode in ("failure", "survival", "density", "hazard"):
+            plain = module(mode, raw, times)
+            log = module("log_" + mode, raw, times)
+            assert log.shape == plain.shape
+            above_floor = plain > 1e-12
+            torch.testing.assert_close(torch.exp(log[above_floor]), plain[above_floor])
+            if mode != "hazard" and not overrides(module, "log_" + mode):
+                torch.testing.assert_close(log, sm.safe_log(plain))
+        log_hazard = module("log_hazard", raw, times)
+        if overrides(module, "log_hazard"):
+            continue
+        if type(module).hazard is not sm.BaseSurvivalModule.hazard:
+            torch.testing.assert_close(log_hazard, sm.safe_log(module("hazard", raw, times)))
+        if type(module).hazard is sm.BaseSurvivalModule.hazard or module.n_causes > 1:
+            log_survival = module("log_survival", raw, times).unsqueeze(-1)
+            torch.testing.assert_close(log_hazard, module("log_density", raw, times) - log_survival)
+
+
+def test_log_probability_modes_are_clamped_to_nonpositive_values(monkeypatch):
+    monkeypatch.setattr(sm.WeibullSurvivalModule, "log_survival", lambda self, p, t: torch.ones(len(p["scale"]), len(t)))
+    monkeypatch.setattr(sm.WeibullSurvivalModule, "log_hazard", lambda self, p, t: torch.ones(len(p["scale"]), len(t)))
+    module = sm.WeibullSurvivalModule()
+    raw = torch.zeros(2, 2)
+    assert torch.all(module("log_survival", raw, VECTOR_TIMES) == 0)
+    # log densities and log hazards are not clamped
+    assert torch.all(module("log_hazard", raw, VECTOR_TIMES) == 1)
 
 
 def test_per_sample_modes_receive_the_time_matrix(monkeypatch):
@@ -229,3 +274,89 @@ def test_per_sample_modes_receive_the_time_matrix(monkeypatch):
 def test_per_sample_times_need_one_row_per_sample():
     with pytest.raises(ValueError, match="one row per sample"):
         sm.WeibullSurvivalModule()("survival", torch.zeros(3, 2), torch.ones(4, 1))
+
+
+def test_log1mexp_matches_the_direct_formula_and_keeps_gradients_finite():
+    x = torch.tensor([-1e-10, -1e-3, -0.5, -0.7, -5.0, -50.0], dtype=torch.float64, requires_grad=True)
+    out = sm.log1mexp(x)
+    torch.testing.assert_close(out, torch.log(-torch.expm1(x)))
+    out.sum().backward()
+    assert torch.isfinite(x.grad).all()
+    zero = torch.tensor(0.0, requires_grad=True)
+    out = sm.log1mexp(zero)
+    assert out == -torch.inf
+    out.backward()
+    assert zero.grad == 0
+
+
+def raw_for(module, **values):
+    # raw parameters giving the requested positive (softplus) or free values
+    raw = []
+    for group in module.params:
+        v = torch.tensor(values[group.name], dtype=torch.float64)
+        raw.append(v if isinstance(group, sm.FreeParameter) and not isinstance(group, sm.PositiveParameter)
+                   else torch.log(torch.expm1(v)))
+    return torch.stack(raw).reshape(1, -1)
+
+
+def test_exact_log_modes_in_the_tails_where_plain_modes_underflow():
+    # exponential: log S = -rate t far beyond float32 underflow
+    module = sm.ExponentialSurvivalModule()
+    raw = raw_for(module, scale=2.0).float()
+    t = torch.tensor([100.0])
+    torch.testing.assert_close(module("log_survival", raw, t), torch.tensor([[-200.0]]))
+    torch.testing.assert_close(module("log_hazard", raw, t), torch.tensor([[[math.log(2.0)]]]))
+
+    # log-normal: hazard where S ~ 1e-30, against the float64 exact value
+    module = sm.LogNormalSurvivalModule()
+    raw = raw_for(module, log_mean=-0.6, log_stddev=0.12)
+    t = torch.tensor([3.0], dtype=torch.float64)
+    w = (math.log(3.0) + 0.6) / 0.12
+    log_f = -0.5 * w * w - math.log(3.0 * 0.12 * math.sqrt(2 * math.pi))
+    log_s = math.log(0.5 * math.erfc(w / math.sqrt(2)))
+    out = module.double()("log_hazard", raw, t)
+    torch.testing.assert_close(out, torch.tensor([[[log_f - log_s]]], dtype=torch.float64))
+    assert module("log_survival", raw, t).item() < math.log(1e-12)
+    # float32 too: no floor, no clamp artifact
+    torch.testing.assert_close(module.float()("log_hazard", raw.float(), t.float()),
+                               torch.tensor([[[log_f - log_s]]], dtype=torch.float32))
+
+    # weibull: finite log hazard where the float32 hazard overflows
+    module = sm.WeibullSurvivalModule()
+    raw = raw_for(module, scale=0.01, shape=12.0).float()
+    t = torch.tensor([1e4])
+    assert torch.isinf(module("hazard", raw, t)).all()
+    expected = math.log(12.0 / 0.01) + 11.0 * math.log(1e4 / 0.01)
+    torch.testing.assert_close(module("log_hazard", raw, t), torch.tensor([[[expected]]]))
+
+
+def test_weibull_log_hazard_at_zero_is_the_exact_limit():
+    module = sm.WeibullSurvivalModule().double()
+    t = torch.tensor([0.0], dtype=torch.float64)
+    for shape, expected in [(0.5, math.inf), (1.0, -math.log(2.0)), (2.0, -math.inf)]:
+        raw = raw_for(module, scale=2.0, shape=shape)
+        assert module("log_hazard", raw, t).item() == expected
+        assert module("log_survival", raw, t).item() == 0.0
+
+
+@pytest.mark.parametrize("make", [
+    lambda child: sm.ProportionalHazardSurvivalModule(child),
+    lambda child: sm.AcceleratedFailureTimeSurvivalModule(child),
+    lambda child: sm.MixtureSurvivalModule([child, sm.ExponentialSurvivalModule()]),
+], ids=["ph", "aft", "mixture"])
+def test_composites_use_the_log_modes_of_their_components(make):
+    # a component far in its tail: plain modes underflow, the composite's log modes do not
+    child = sm.ExponentialSurvivalModule()
+    module = make(child).double().eval()
+    raw = torch.zeros(2, module.get_param_number(), dtype=torch.float64)
+    if isinstance(module, sm.MixtureSurvivalModule):
+        raw[:, 2] = 3.0  # first component faster: the second dominates the tail
+    else:
+        module.baseline_params.data.fill_(3.0)
+    t = torch.tensor([5000.0], dtype=torch.float64)
+    assert (module("survival", raw, t) == 0).all()
+    log_s = module("log_survival", raw, t)
+    assert torch.isfinite(log_s).all() and (log_s < -100).all()
+    # and log h = log f - log S stays exact
+    torch.testing.assert_close(module("log_hazard", raw, t)[..., 0],
+                               module("log_density", raw, t)[..., 0] - log_s)

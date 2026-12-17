@@ -14,6 +14,8 @@ from typing import Callable
 import abc
 import inspect
 
+from .survival_modules import safe_log  # re-exported: the floor of the default log modes
+
 __all__ = [
     "BrierLoss",
     "SquaredLoss",
@@ -368,7 +370,7 @@ class LinearCombinationLoss(BaseSurvivalLoss):
         """
         return " + ".join(f"{c} * {l}" for l, c in zip(self.losses, self.coeffs))
 
-def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence):
+def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence, fill=1.0):
     r"""Evaluate each sample at specific, paired times.
 
     Meant to be called by loss modules that need predictions at the
@@ -394,13 +396,15 @@ def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence
     check_divergence : {"raise", "warn", "no"}
         Policy forwarded to the model. On the gpu path the model also checks
         the rows that are not needed.
+    fill : float, default=1.0
+        Value held by the rows that are not needed, e.g. 0.0 for log modes,
+        so callers can sum on the full batch without further masking.
 
     Returns
     -------
     torch.Tensor, shape (n,) or (n, K)
         Prediction of sample i at time t_i, aligned with the full batch.
-        Rows not needed hold 1.0, whose log is 0, so callers can take logs
-        and sum on the full batch without further masking.
+        Rows not needed hold ``fill``.
 
     Notes
     -----
@@ -422,10 +426,10 @@ def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence
         # Every row was evaluated: neutralize the ones not needed. masked_fill
         # also blocks their gradient, so NaN or inf there cannot reach the loss.
         mask = rows.view(-1, *[1] * (preds.ndim - 1))  # broadcast over causes
-        return preds.masked_fill(~mask, 1.0)
-    # Only `rows` were evaluated: put them back into a full-size tensor of ones.
-    # index_put is out of place and differentiable.
-    full = preds.new_ones((len(times),) + preds.shape[1:])
+        return preds.masked_fill(~mask, fill)
+    # Only `rows` were evaluated: put them back into a full-size tensor of
+    # fill values. index_put is out of place and differentiable.
+    full = preds.new_full((len(times),) + preds.shape[1:], fill)
     return full.index_put((rows,), preds)
 
 
@@ -457,20 +461,20 @@ def compute_fll(model, x, events, times, gpu, censoring_alpha, check_divergence=
                 +w_i\log S(t_i)\Bigr],\qquad
             w_i=[d_i>0]+\alpha[d_i=0],
 
-        with logarithms floored by :func:`safe_log`.
+        with the logarithms given by the ``log_hazard`` and ``log_survival``
+        modes of the model.
     """
     observed = events > 0
 
-    # S(t_i) is needed for every sample: (n,)
-    survival = _evaluate_at_paired_times(model, "survival", x, times, None, gpu, check_divergence)
-    # h_k(t_i) only for events; censored rows hold 1 in every column: (n, K)
-    hazards = _evaluate_at_paired_times(model, "hazard", x, times, observed, gpu, check_divergence)
-    # hazard of the observed cause, 1 (log 0) for censored samples: (n,)
-    hazard = _select_cause(hazards, events)
+    # log S(t_i) is needed for every sample: (n,)
+    log_survival = _evaluate_at_paired_times(model, "log_survival", x, times, None, gpu, check_divergence)
+    # log h_k(t_i) only for events; censored rows hold 0 in every column: (n, K)
+    log_hazards = _evaluate_at_paired_times(model, "log_hazard", x, times, observed, gpu, check_divergence, fill=0.0)
+    # log hazard of the observed cause, 0 for censored samples: (n,)
+    log_hazard = _select_cause(log_hazards, events)
 
-    weight = torch.where(observed, 1.0, censoring_alpha).to(survival.dtype)
-    log_lik = safe_log(hazard) + weight * safe_log(survival)
-    return -log_lik.mean()
+    weight = torch.where(observed, 1.0, censoring_alpha).to(log_survival.dtype)
+    return -(log_hazard + weight * log_survival).mean()
 
 
 class FullLikelihoodLoss(BaseSurvivalLoss):
@@ -505,26 +509,27 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
     censoring; a boolean indicator is read as a single cause. For batch size
     N and observed times :math:`t_i`, the likelihood of the observed
     (time, cause) pairs uses the subdensity :math:`f_k=h_kS` of the observed
-    cause, written in terms of the cause-specific hazards :math:`h_k` (mode
-    ``hazard``) and the all-cause survival :math:`S` (mode ``survival``):
+    cause, written in terms of the log cause-specific hazards
+    :math:`\log h_k` (mode ``log_hazard``) and the log all-cause survival
+    :math:`\log S` (mode ``log_survival``):
 
     .. math::
 
         L=-\frac1N\sum_i\Bigl[
-            [d_i>0]\,\ell\bigl(h_{d_i}(t_i)\bigr)
-            +w_i\,\ell\bigl(S(t_i)\bigr)\Bigr],
-        \qquad w_i=[d_i>0]+\alpha[d_i=0],
+            [d_i>0]\log h_{d_i}(t_i)+w_i\log S(t_i)\Bigr],
+        \qquad w_i=[d_i>0]+\alpha[d_i=0].
 
-    with :math:`\ell(p)=\log\max(p,10^{-12})` (:func:`safe_log`): a zero
-    or tiny probability is a large finite penalty with zero gradient, while
-    NaN or positive infinity give a non-finite loss that the divergence
+    The loss takes no logarithms itself: log-space formulas of the modules
+    are used as they are. The default log modes are floored at
+    :math:`\log 10^{-12}` (:func:`survcraft.survival_modules.safe_log`), so a
+    zero or tiny probability is a large finite penalty with zero gradient,
+    while NaN or infinities give a non-finite loss that the divergence
     policy reports. Empty groups contribute zero. No cumulative incidence
     integral is computed.
 
     With a single cause every event is an event of that cause, whatever its
-    code, and the likelihood is the usual :math:`e_i\log f_i+\alpha(1-e_i)\log S_i`
-    up to the hazard floor :math:`h=f/\max(S,\epsilon)` of modules without an
-    analytic hazard. For K > 1 the codes must not exceed K; to avoid a
+    code, and the likelihood is the usual :math:`e_i\log f_i+\alpha(1-e_i)\log S_i`,
+    with :math:`\log f=\log h+\log S`. For K > 1 the codes must not exceed K; to avoid a
     per-batch device-to-host readback this is not checked here but once by
     :meth:`survcraft.adapters.SurvivalPredictor.train`.
 
@@ -1101,8 +1106,8 @@ class SquaredLoss(BaseSurvivalLoss):
         return compute_squared_loss(preds, events, times)
 
 
-def _event_cause_hazards(model, x, event_times, event_codes, **kwargs):
-    r"""Evaluate each sample's hazard of the cause of each event, at its time.
+def _event_cause_log_hazards(model, x, event_times, event_codes, **kwargs):
+    r"""Evaluate each sample's log hazard of the cause of each event, at its time.
 
     Parameters
     ----------
@@ -1120,12 +1125,12 @@ def _event_cause_hazards(model, x, event_times, event_codes, **kwargs):
     Returns
     -------
     torch.Tensor, shape (n_samples, n_events)
-        Entry (j, e) is :math:`h_{d_e}(t_e\mid x_j)`, the hazard of sample j
-        for the cause of event e.
+        Entry (j, e) is :math:`\log h_{d_e}(t_e\mid x_j)`, the log hazard
+        (mode ``log_hazard``) of sample j for the cause of event e.
     """
-    hazard = model("hazard", x, event_times, **kwargs)  # (n, E, K)
+    log_hazard = model("log_hazard", x, event_times, **kwargs)  # (n, E, K)
     # select along the event axis: (E, n, K) -> (E, n) -> (n, E)
-    return _select_cause(hazard.transpose(0, 1), event_codes.long()).transpose(0, 1)
+    return _select_cause(log_hazard.transpose(0, 1), event_codes.long()).transpose(0, 1)
 
 
 def compute_partial_likelihood_iter(model, x, events, times):
@@ -1152,19 +1157,19 @@ def compute_partial_likelihood_iter(model, x, events, times):
 
     Notes
     -----
-    Experimental loop implementation using unprotected log hazard ratios.
+    Experimental loop implementation on the model's log hazards.
     Includes singleton risk sets. May return the Python value -0.0 when
     there are no events; does not enforce the scalar tensor contract.
     """
     # inefficient, computing hazard also for censoring times and multiple times for repeated event times
-    hazards = _event_cause_hazards(model, x, times, events)
+    log_hazards = _event_cause_log_hazards(model, x, times, events)
 
     acc = 0.0
     for i, t in enumerate(times):
         if events[i]:
             risk_set = times >= t
             if torch.any(risk_set):
-                acc += torch.log(hazards[i, i] / torch.sum(hazards[risk_set, i]))
+                acc += log_hazards[i, i] - torch.logsumexp(log_hazards[risk_set, i], dim=0)
     return -acc
 
 def compute_partial_likelihood_vec(model, x, event, time, epsilon):
@@ -1191,52 +1196,23 @@ def compute_partial_likelihood_vec(model, x, event, time, epsilon):
 
     Notes
     -----
-    Experimental vectorized implementation. Drops singleton risk sets,
-    adds epsilon to denominators, and takes unprotected log ratios. Uses
-    a sum reduction; may produce infinities for zero numerator hazards.
+    Experimental vectorized implementation on the model's log hazards.
+    Drops singleton risk sets and adds epsilon to denominators, in log
+    space. Uses a sum reduction.
     """
     event_time = time[event]
     risk_sets = time.unsqueeze(-1) >= event_time
     # remove eventual risk set with 1 element, since if the hazard is zero then the likelihood is nan
     keep = risk_sets.sum(dim=0) > 1
-    hazard = _event_cause_hazards(model, x, event_time, event[event])
-    top = torch.diag(hazard[event])[keep]
-    bot = torch.sum(hazard * risk_sets, dim=-2)[keep]
-    lh = top / (bot + epsilon)
+    log_hazard = _event_cause_log_hazards(model, x, event_time, event[event])
+    top = torch.diag(log_hazard[event])[keep]
+    # log(sum_{j in R} h_j + epsilon)
+    bot = torch.logsumexp(log_hazard.masked_fill(~risk_sets, float("-inf")), dim=-2)
+    bot = torch.logaddexp(bot, torch.log(torch.as_tensor(epsilon, dtype=bot.dtype, device=bot.device)))[keep]
 
-    return -torch.sum(torch.log(lh))
+    return -torch.sum(top - bot)
 
-def safe_log(x, epsilon=1e-12):
-    r"""Take a logarithm after clamping to a numerical floor.
-
-    Parameters
-    ----------
-    x : torch.Tensor
-        Values to transform.
-    epsilon : float or torch.Tensor, default=1e-12
-        Lower bound, moved to x.device if needed; should be positive.
-
-    Returns
-    -------
-    torch.Tensor
-        ``log(clamp(x, min=epsilon))`` with the same shape as x.
-
-    Notes
-    -----
-    The single logarithm used by the likelihood objectives. Values below the
-    floor, zero included, give ``log(epsilon)`` (a large finite penalty) with
-    zero gradient; the floor also keeps 1/x finite, so subnormal values
-    cannot produce infinite gradients. NaN stays NaN and positive infinity
-    stays infinite, so invalid predictions yield a non-finite loss that the
-    divergence policy reports.
-    """
-    if isinstance(epsilon, Tensor):
-        # a registered buffer may live on another device than the predictions
-        epsilon = epsilon.to(x.device)
-    return torch.log(torch.clamp(x, min=epsilon))
-
-
-def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_divergence="raise"):
+def compute_partial_likelihood_vec_safe(model, x, event, time, check_divergence="raise"):
     r"""Compute a stable summed cause-specific hazard partial likelihood.
 
     Parameters
@@ -1250,8 +1226,8 @@ def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_di
         Cause codes, 0 for right censoring (booleans read as codes 0/1).
     time : torch.Tensor, shape (n_samples,)
         Finite nonnegative event or censoring times on the model device.
-    epsilon : float or torch.Tensor
-        Numerical floor or denominator offset used by this implementation.
+    check_divergence : {"raise", "warn", "no"}, default="raise"
+        Policy forwarded to the model.
 
     Returns
     -------
@@ -1267,10 +1243,9 @@ def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_di
         return torch.zeros((), dtype=time.dtype, device=time.device)
 
     event_times = time[observed]
-    # (n, E): hazard of every sample for the cause of each event
-    hazard = _event_cause_hazards(model, x, event_times, event[observed], check_divergence=check_divergence)
+    # (n, E): log hazard of every sample for the cause of each event
+    log_hazard = _event_cause_log_hazards(model, x, event_times, event[observed], check_divergence=check_divergence)
     risk_sets = time.unsqueeze(-1) >= event_times
-    log_hazard = safe_log(hazard, epsilon)
 
     top = torch.diag(log_hazard[observed])
     masked_log_hazard = log_hazard.masked_fill(~risk_sets, float("-inf"))
@@ -1315,7 +1290,7 @@ def compute_partial_likelihood_sorted(model, x, event, time, epsilon):
     and has no event-free guard.
     """
     idx = torch.argsort(-time)
-    log_hazard = safe_log(_event_cause_hazards(model, x, time, event), epsilon)
+    log_hazard = _event_cause_log_hazards(model, x, time, event)
 
     event = event[idx]
     log_hazard = log_hazard[idx]
@@ -1328,16 +1303,6 @@ def compute_partial_likelihood_sorted(model, x, event, time, epsilon):
 class PartialLikelihoodLoss(BaseSurvivalLoss):
     r"""Minimize the summed hazard partial likelihood over observed events.
 
-    Parameters
-    ----------
-    epsilon : float, default=1e-12
-        Lower bound for hazard values before logarithms; should be positive.
-
-    Attributes
-    ----------
-    epsilon : torch.Tensor
-        Registered float32 numerical-floor buffer.
-
     Notes
     -----
     For each event i, of cause :math:`d_i`, the risk set is
@@ -1346,8 +1311,11 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
 
     .. math::
 
-        L=-\sum_{i:d_i>0}\left[\log\max(h_{id_i}(t_i),\epsilon)
-           -\log\sum_{j\in R(t_i)}\max(h_{jd_i}(t_i),\epsilon)\right].
+        L=-\sum_{i:d_i>0}\left[\log h_{id_i}(t_i)
+           -\log\sum_{j\in R(t_i)}h_{jd_i}(t_i)\right],
+
+    with the log hazards given by the ``log_hazard`` mode of the model (the
+    default log modes are floored at :math:`\log 10^{-12}`).
 
     Samples with an event of another cause stay in the risk set until their
     event time, as in the usual cause-specific Cox model. With a single
@@ -1360,21 +1328,8 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
     Event-free batches return a device-local scalar zero without gradients;
     non-finite log terms are replaced by zero.
 
-    Requests hazard.
-    The positive epsilon contract is not validated by the constructor.
+    Requests log_hazard.
     """
-    # arguments shown in history_key when not at their defaults
-    objective_params = ("epsilon",)
-
-    def __init__(self, epsilon=1e-12):
-        r"""Initialize objective options and registered state.
-
-        See Also
-        --------
-        PartialLikelihoodLoss : Constructor parameters and objective definition.
-        """
-        super().__init__()
-        self.register_buffer("epsilon", torch.tensor(epsilon, dtype=torch.float32))
 
     def forward(self, model, x, events, times, *, check_divergence="raise"):
         r"""Compute the scalar objective defined by this loss.
@@ -1413,4 +1368,4 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
         events = check_survival_outcomes(events, times)
-        return compute_partial_likelihood_vec_safe(model, x, events, times, epsilon=self.epsilon, check_divergence=check_divergence)
+        return compute_partial_likelihood_vec_safe(model, x, events, times, check_divergence=check_divergence)

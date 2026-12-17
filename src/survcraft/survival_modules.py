@@ -196,7 +196,11 @@ class SoftmaxParameter(SurvivalParameter):
 # each sample is evaluated only at its own m times (see BaseSurvivalModule).
 TIME_MODES = frozenset({
     "failure", "survival", "density", "hazard", "survival_and_density",
+    "log_failure", "log_survival", "log_density", "log_hazard",
 })
+
+# natural logarithms of the modes of the same name without the prefix
+LOG_MODES = frozenset({"log_failure", "log_survival", "log_density", "log_hazard"})
 
 # survival_and_density returns this triple of quantities, each shaped, checked
 # and clamped like the mode of the same name
@@ -204,12 +208,75 @@ JOINT_OUTPUTS = ("survival", "density", "hazard")
 
 # outputs carrying a trailing cause axis of length n_causes in forward;
 # the all-cause survival has none
-CAUSE_MODES = frozenset({"failure", "density", "hazard"})
+CAUSE_MODES = frozenset({
+    "failure", "density", "hazard", "log_failure", "log_density", "log_hazard",
+})
 
 
 def _map_outputs(fn, ret):
     r"""Apply fn to a prediction, or to each element of a joint prediction."""
     return tuple(fn(r) for r in ret) if isinstance(ret, tuple) else fn(ret)
+
+
+_LN2 = math.log(2.0)
+
+
+def log1mexp(x):
+    r"""Compute log(1 - exp(x)) for x <= 0 without cancellation.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Nonpositive values, e.g. a log survival.
+
+    Returns
+    -------
+    torch.Tensor
+        ``log(1 - exp(x))``, -inf at x = 0.
+
+    Notes
+    -----
+    Uses ``log(-expm1(x))`` near zero and ``log1p(-exp(x))`` below
+    ``-log 2`` (Maechler, 2012). Each branch receives inputs valid for it, so
+    the unselected branch cannot produce NaN gradients; x = 0 gives -inf
+    with zero gradient instead of an infinite one.
+    """
+    near_zero = x > -_LN2
+    zero = x == 0
+    x_near = torch.where(near_zero & ~zero, x, -_LN2)
+    x_far = torch.where(near_zero, -_LN2, x)
+    out = torch.where(near_zero, torch.log(-torch.expm1(x_near)), torch.log1p(-torch.exp(x_far)))
+    return out.masked_fill(zero, float("-inf"))
+
+
+def safe_log(x, epsilon=1e-12):
+    r"""Take a logarithm after clamping to a numerical floor.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Values to transform.
+    epsilon : float or torch.Tensor, default=1e-12
+        Lower bound, moved to x.device if needed; should be positive.
+
+    Returns
+    -------
+    torch.Tensor
+        ``log(clamp(x, min=epsilon))`` with the same shape as x.
+
+    Notes
+    -----
+    The logarithm used by the default log modes. Values below the
+    floor, zero included, give ``log(epsilon)`` (a large finite penalty) with
+    zero gradient; the floor also keeps 1/x finite, so subnormal values
+    cannot produce infinite gradients. NaN stays NaN and positive infinity
+    stays infinite, so invalid predictions yield a non-finite loss that the
+    divergence policy reports.
+    """
+    if isinstance(epsilon, torch.Tensor):
+        # a registered buffer may live on another device than the predictions
+        epsilon = epsilon.to(x.device)
+    return torch.log(torch.clamp(x, min=epsilon))
 
 
 class BaseSurvivalModule(torch.nn.Module):
@@ -244,7 +311,9 @@ class BaseSurvivalModule(torch.nn.Module):
     internally by composite baselines; arbitrary batch axes are not uniformly
     supported by concrete modules.
 
-    ``failure``, ``survival``, ``density``, and ``hazard`` require a shared
+    ``failure``, ``survival``, ``density``, and ``hazard``, and their
+    logarithms ``log_failure``, ``log_survival``, ``log_density``, and
+    ``log_hazard``, require a shared
     scalar or one-dimensional time tensor, returning ``(n_samples,)`` or
     ``(n_samples, n_times)`` respectively, or **per-sample times** of shape
     ``(n_samples, m)``, returning ``(n_samples, m)``: row i holds the times
@@ -271,20 +340,27 @@ class BaseSurvivalModule(torch.nn.Module):
     mutual recursion, and implement density or override hazard if needed.
     Unimplemented summary modes raise NotImplementedError. The default
     identities are :math:`F=1-S`, :math:`S=1-F`, and
-    :math:`h=f/\operatorname{clamp}(S,\epsilon,1)`.
-    ``forward`` clamps F and S to [0, 1], other quantities except risk to
-    nonnegative values, and leaves NaNs unchanged. Range checks do not check
+    :math:`h=f/\operatorname{clamp}(S,\epsilon,1)`. The log modes default to
+    :func:`safe_log` of the corresponding mode (floored at :math:`\log
+    10^{-12}`), except that without an analytic hazard
+    :math:`\log h=\log f-\log S`; override them where a formula in log space
+    is more accurate, e.g. in the tails.
+    ``forward`` clamps F and S to [0, 1], log F and log S to nonpositive
+    values, other quantities except risk, log f and log h to nonnegative
+    values, and leaves NaNs unchanged. Range checks do not check
     finiteness or monotonicity; the estimator's TorchModel checks finiteness.
 
     Competing risks. ``forward`` appends a trailing cause axis of length
-    ``n_causes`` to ``failure``, ``density``, and ``hazard``, and to the
+    ``n_causes`` to ``failure``, ``density``, and ``hazard`` and their log
+    modes, and to the
     density and hazard of ``survival_and_density``: ``(n_samples, n_times,
     n_causes)`` for a time vector, ``(n_samples, n_causes)`` for a scalar
     time and ``(n_samples, m, n_causes)`` for per-sample times. With K
     causes these are the cumulative incidence functions :math:`F_k`, the
     subdensities :math:`f_k=dF_k/dt`, and the cause-specific hazards
     :math:`h_k=f_k/S`. ``survival`` is the all-cause survival
-    :math:`S=1-\sum_kF_k` and has no cause axis, nor have summary modes.
+    :math:`S=1-\sum_kF_k` and has no cause axis, nor have ``log_survival``
+    and summary modes.
     Single-risk modules have ``n_causes = 1``: their methods return the
     all-cause quantities without a cause axis and ``forward`` adds a unit
     one, so losses handle every module through the same layout. Methods of
@@ -305,6 +381,10 @@ class BaseSurvivalModule(torch.nn.Module):
         "density",
         "hazard",
         "survival_and_density",
+        "log_failure",
+        "log_survival",
+        "log_density",
+        "log_hazard",
         "expected_time",
         "median_time",
         "risk",
@@ -509,8 +589,9 @@ class BaseSurvivalModule(torch.nn.Module):
         Returns
         -------
         torch.Tensor
-            ``ret`` clamped to [0, 1] for probabilities and to nonnegative
-            values otherwise, except risk.
+            ``ret`` clamped to [0, 1] for probabilities, to nonpositive values
+            for their logarithms, and to nonnegative values otherwise, except
+            risk, log_density and log_hazard.
 
         Raises
         ------
@@ -531,7 +612,7 @@ class BaseSurvivalModule(torch.nn.Module):
         if self.enable_checks:
             # check for negative values
             ret_min = ret.min().item()
-            if mode != "risk" and ret_min < 0:
+            if mode != "risk" and mode not in LOG_MODES and ret_min < 0:
                 msg = f"Found {(ret < 0).sum().item()} negative values in {mode} survival output of {self.__class__.__name__} with minimum value {ret_min}"
                 if ret_min > -1e6:
                     warn(msg)
@@ -550,7 +631,10 @@ class BaseSurvivalModule(torch.nn.Module):
         # clamping results to correct mistakes due to numerical instability
         if mode in {"failure", "survival"}:
             ret = ret.clamp(min=0.0, max=1.0)
-        elif mode != "risk":
+        elif mode in {"log_failure", "log_survival"}:
+            # logarithms of probabilities
+            ret = ret.clamp(max=0.0)
+        elif mode not in LOG_MODES and mode != "risk":
             ret = ret.clamp(min=0.0)
 
         return ret
@@ -728,6 +812,111 @@ class BaseSurvivalModule(torch.nn.Module):
             f"density method not implemented in {type(self).__name__}"
         )
 
+    def log_failure(self, params, times):
+        r"""Return the natural logarithm of the cumulative failure probabilities F(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping, at least
+            log(1e-12) for the defaults.
+
+        Notes
+        -----
+        Default implementation is safe_log(failure), floored at log(1e-12).
+        Override it with a formula computed in log space where the default
+        loses precision.
+        """
+        return safe_log(self.failure(params, times))
+
+    def log_survival(self, params, times):
+        r"""Return the natural logarithm of the survival probabilities S(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping, at least
+            log(1e-12) for the defaults.
+
+        Notes
+        -----
+        Default implementation is safe_log(survival), floored at log(1e-12).
+        Override it with a formula computed in log space where the default
+        loses precision.
+        """
+        return safe_log(self.survival(params, times))
+
+    def log_density(self, params, times):
+        r"""Return the natural logarithm of the event-time probability density f(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping, at least
+            log(1e-12) for the defaults.
+
+        Notes
+        -----
+        Default implementation is safe_log(density), floored at log(1e-12).
+        Override it with a formula computed in log space where the default
+        loses precision.
+        """
+        return safe_log(self.density(params, times))
+
+    def log_hazard(self, params, times):
+        r"""Return the natural logarithm of the instantaneous hazard h(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping, at least
+            log(1e-12) for the defaults.
+
+        Notes
+        -----
+        Default implementation is safe_log(hazard) when the class overrides
+        hazard, and log_density - log_survival otherwise; the latter is 0
+        where both density and survival are below the floor 1e-12. Override
+        it with a formula computed in log space where the default loses
+        precision.
+        """
+        if type(self).hazard is not BaseSurvivalModule.hazard:
+            # an analytic hazard is more accurate than the ratio of two floored values
+            return safe_log(self.hazard(params, times))
+        return self.log_density(params, times) - self.log_survival(params, times)
+
     def expected_time(self, params):
         r"""Return the expected event time.
 
@@ -858,7 +1047,7 @@ class ExponentialSurvivalModule(BaseSurvivalModule):
         ExponentialSurvivalModule : Constructor parameters, inherited options, and formulas.
         """
         super().__init__([pp_func("scale")], *args, **kwargs)
-        self.register_buffer("ln2", torch.log(torch.tensor(2.0)))
+        self.register_buffer("ln2", torch.tensor(math.log(2.0), dtype=torch.float64))
 
     def density(self, params, times):
         r"""Return the event-time probability density f(t).
@@ -1008,6 +1197,80 @@ class ExponentialSurvivalModule(BaseSurvivalModule):
         l = params["scale"]
         return l.squeeze(dim=1)
 
+    def log_survival(self, params, times):
+        r"""Return the exact log survival -scale * t.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return -times * params["scale"]
+
+    def log_hazard(self, params, times):
+        r"""Return the exact log hazard log(scale), constant in time.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        log_l = torch.log(params["scale"])
+        return log_l.expand(torch.broadcast_shapes(log_l.shape, times.shape)) if len(times.shape) > 0 else log_l
+
+    def log_density(self, params, times):
+        r"""Return the exact log density log(scale) - scale * t.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        l = params["scale"]
+        return torch.log(l) - times * l
+
+    def log_failure(self, params, times):
+        r"""Return the exact log failure log(1 - exp(-scale * t)).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return log1mexp(self.log_survival(params, times))
+
 
 class WeibullSurvivalModule(BaseSurvivalModule):
     r"""Model a Weibull distribution with positive time scale and shape.
@@ -1076,7 +1339,7 @@ class WeibullSurvivalModule(BaseSurvivalModule):
             *args,
             **kwargs,
         )
-        self.register_buffer("ln2", torch.log(torch.tensor(2.0)))
+        self.register_buffer("ln2", torch.tensor(math.log(2.0), dtype=torch.float64))
         self.register_buffer("zero", torch.tensor(0.0))
 
     def survival(self, params, times):
@@ -1219,6 +1482,99 @@ class WeibullSurvivalModule(BaseSurvivalModule):
         l, k = params["scale"].squeeze(-1), params["shape"].squeeze(-1)
         return l * torch.pow(self.ln2, 1 / k)
 
+    def _log_scaled_times(self, params, times):
+        r"""Return log(t / scale), with safe values at t = 0, and the zero-time mask."""
+        l = params["scale"].clamp_min(torch.finfo(params["scale"].dtype).tiny)
+        zero_times = times == 0
+        safe_times = torch.where(zero_times, torch.ones_like(times), times)
+        return torch.log(safe_times) - torch.log(l), zero_times
+
+    def log_survival(self, params, times):
+        r"""Return the exact log survival -(t / scale)^shape.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        k = params["shape"]
+        log_scaled, zero_times = self._log_scaled_times(params, times)
+        log_power = k * log_scaled
+        # same overflow guard as survival
+        max_log_power = math.log(torch.finfo(log_power.dtype).max) - 1.0
+        log_survival = -torch.exp(log_power.clamp(max=max_log_power))
+        return log_survival.masked_fill(zero_times, 0.0)
+
+    def log_hazard(self, params, times):
+        r"""Return the exact log hazard log(shape / scale) + (shape - 1) log(t / scale).
+
+        At t = 0 it is the exact limit: +inf for shape < 1, -log(scale) for
+        shape = 1 and -inf for shape > 1.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        l, k = params["scale"], params["shape"]
+        log_scaled, zero_times = self._log_scaled_times(params, times)
+        log_hazard = torch.log(k) - torch.log(l) + (k - 1) * log_scaled
+        zero_limit = torch.where(k == 1, -torch.log(l), torch.full_like(l, float("-inf")))
+        zero_limit = zero_limit.masked_fill(k < 1, float("inf"))
+        return torch.where(zero_times, zero_limit, log_hazard)
+
+    def log_density(self, params, times):
+        r"""Return the exact log density log_hazard + log_survival, with the limits of log_hazard at t = 0.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self.log_hazard(params, times) + self.log_survival(params, times)
+
+    def log_failure(self, params, times):
+        r"""Return the exact log failure log(1 - S(t)).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return log1mexp(self.log_survival(params, times))
+
 
 class LogNormalSurvivalModule(BaseSurvivalModule):
     r"""Model a log-normal distribution with a free log mean.
@@ -1276,8 +1632,8 @@ class LogNormalSurvivalModule(BaseSurvivalModule):
             **kwargs,
         )
 
-        self.register_buffer("sqrt2", torch.sqrt(torch.tensor(2.0)))
-        self.register_buffer("sqrt2pi", torch.sqrt(torch.tensor(2.0 * torch.pi)))
+        self.register_buffer("sqrt2", torch.tensor(math.sqrt(2.0), dtype=torch.float64))
+        self.register_buffer("sqrt2pi", torch.tensor(math.sqrt(2.0 * math.pi), dtype=torch.float64))
         self.register_buffer("zero", torch.tensor(0.0))
 
     def _normal(self, params, times):
@@ -1421,7 +1777,89 @@ class LogNormalSurvivalModule(BaseSurvivalModule):
         mu = params["log_mean"].squeeze(-1)
         return torch.exp(mu)
 
+    def _standardized(self, params, times):
+        r"""Return the standardized log time w = (log(t + epsilon) - log_mean) / log_stddev."""
+        mu, sigma = params["log_mean"], params["log_stddev"]
+        return (torch.log(times + self.epsilon) - mu) / sigma
 
+    def log_survival(self, params, times):
+        r"""Return the exact log survival log Phi(-w).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return torch.special.log_ndtr(-self._standardized(params, times))
+
+    def log_failure(self, params, times):
+        r"""Return the exact log failure log Phi(w).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return torch.special.log_ndtr(self._standardized(params, times))
+
+    def log_density(self, params, times):
+        r"""Return the exact log density of the epsilon-shifted log-normal.
+
+        Finite at t = 0, where density reports zero by convention.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        sigma = params["log_stddev"]
+        w = self._standardized(params, times)
+        return -0.5 * torch.square(w) - torch.log(times + self.epsilon) - torch.log(sigma * self.sqrt2pi)
+
+    def log_hazard(self, params, times):
+        r"""Return the exact log hazard log_density - log_survival.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self.log_density(params, times) - self.log_survival(params, times)
+
+    def hazard(self, params, times):
+        return torch.exp(self.log_hazard(params, times))
 
 class LevySurvivalModule(BaseSurvivalModule):
     r"""Model a zero-location Lévy first-passage distribution.
@@ -1475,8 +1913,8 @@ class LevySurvivalModule(BaseSurvivalModule):
             *args,
             **kwargs
         )
-        self.register_buffer("sqrt_pi", torch.sqrt(torch.tensor(torch.pi)))
-        self.register_buffer("gamma_squared", torch.tensor(0.4769362762044699**2))  # (erfcinv(1/2))^2
+        self.register_buffer("sqrt_pi", torch.tensor(math.sqrt(math.pi), dtype=torch.float64))
+        self.register_buffer("gamma_squared", torch.tensor(0.4769362762044699**2, dtype=torch.float64))  # (erfcinv(1/2))^2
 
     
     def survival(self, params, times):
@@ -1609,6 +2047,97 @@ class LevySurvivalModule(BaseSurvivalModule):
         D, x0 = params["D"].squeeze(-1), params["x0"].squeeze(-1)
         return (x0.pow(2) / (4 * D * self.gamma_squared)).to(x0.device)
 
+    def _levy_argument(self, params, times):
+        r"""Return a = x0 / sqrt(4 D t), with safe values at t = 0, and the positive-time mask."""
+        D, x0 = params["D"], params["x0"]
+        positive = times > 0
+        safe_times = torch.where(positive, times, torch.ones_like(times))
+        return x0 / torch.sqrt(4 * D * safe_times), positive, safe_times
+
+    def log_survival(self, params, times):
+        r"""Return the exact log survival log erf(a); 0 at t = 0.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        a, positive, _ = self._levy_argument(params, times)
+        # erf(a) is close to 1 for large a: log1p(-erfc(a)) keeps its precision
+        large = a > 1
+        a_large = torch.where(large, a, torch.full_like(a, 2.0))
+        a_small = torch.where(large, torch.full_like(a, 0.5), a)
+        log_survival = torch.where(large, torch.log1p(-torch.erfc(a_large)), torch.log(torch.erf(a_small)))
+        return log_survival.masked_fill(~positive, 0.0)
+
+    def log_failure(self, params, times):
+        r"""Return the exact log failure log erfc(a) = log erfcx(a) - a^2; -inf at t = 0.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        a, positive, _ = self._levy_argument(params, times)
+        log_failure = torch.log(torch.special.erfcx(a)) - torch.square(a)
+        return log_failure.masked_fill(~positive, float("-inf"))
+
+    def log_density(self, params, times):
+        r"""Return the exact log density; -inf at t = 0.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        D, x0 = params["D"], params["x0"]
+        a, positive, safe_times = self._levy_argument(params, times)
+        log_density = (torch.log(D * x0) - torch.square(a) - torch.log(2 * self.sqrt_pi)
+                       - 1.5 * torch.log(D * safe_times))
+        return log_density.masked_fill(~positive, float("-inf"))
+
+    def log_hazard(self, params, times):
+        r"""Return the exact log hazard log_density - log_survival; -inf at t = 0.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self.log_density(params, times) - self.log_survival(params, times)
+
 
 class InverseGaussianSurvivalModule(BaseSurvivalModule):
     r"""Model a unit-diffusion first-passage time with negative drift.
@@ -1671,8 +2200,8 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
             *args,
             **kwargs
         )
-        self.register_buffer("sqrt_pi", torch.sqrt(torch.tensor(torch.pi)))
-        self.register_buffer("sqrt2pi", torch.sqrt(torch.tensor(2.0 * torch.pi)))
+        self.register_buffer("sqrt_pi", torch.tensor(math.sqrt(math.pi), dtype=torch.float64))
+        self.register_buffer("sqrt2pi", torch.tensor(math.sqrt(2.0 * math.pi), dtype=torch.float64))
 
     def _get_params(self, params):
         r"""Convert positive drift magnitude to the clipped negative drift.
@@ -1856,6 +2385,29 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
         """
         raise NotImplementedError("Median time not implemented for this module")
         
+
+    def log_density(self, params, times):
+        r"""Return the exact log density; -inf at t = 0.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        x0, mu = self._get_params(params)
+        positive = times > 0
+        safe_times = torch.where(positive, times, torch.ones_like(times))
+        log_density = (torch.log(x0) - torch.log(self.sqrt2pi) - 1.5 * torch.log(safe_times)
+                       - torch.square(x0 + mu * safe_times) / (2 * safe_times))
+        return log_density.masked_fill(~positive, float("-inf"))
 
 
 class StepExpSurvivalModule(BaseSurvivalModule):
@@ -2302,6 +2854,81 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
         """
         return params["relative_risk"].squeeze(dim=1)
 
+    def log_survival(self, params, times):
+        r"""Return relative_risk * log S0(t) from the baseline's log survival.
+
+        Unlike survival, no epsilon is added in training mode: the
+        logarithm has no singular gradient to protect.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return params["relative_risk"] * self._baseline("log_survival", times)
+
+    def log_hazard(self, params, times):
+        r"""Return log(relative_risk) + log h0(t) from the baseline's log hazard.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return torch.log(params["relative_risk"]) + self._baseline("log_hazard", times)
+
+    def log_density(self, params, times):
+        r"""Return log_hazard + log_survival.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self.log_hazard(params, times) + self.log_survival(params, times)
+
+    def log_failure(self, params, times):
+        r"""Return log(1 - S(t)) from the exact log survival.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return log1mexp(self.log_survival(params, times))
+
 
 class AcceleratedFailureTimeSurvivalModule(BaseSurvivalModule):
     r"""Rescale a shared baseline time by a positive relative risk.
@@ -2566,6 +3193,80 @@ class AcceleratedFailureTimeSurvivalModule(BaseSurvivalModule):
         rr = params["relative_risk"]
         return (self._baseline("median_time") / rr).squeeze(dim=-1)
 
+    def log_failure(self, params, times):
+        r"""Return log F0(relative_risk * t) from the baseline.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self._baseline("log_failure", params["relative_risk"] * times)
+
+    def log_survival(self, params, times):
+        r"""Return log S0(relative_risk * t) from the baseline.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self._baseline("log_survival", params["relative_risk"] * times)
+
+    def log_hazard(self, params, times):
+        r"""Return log(relative_risk) + log h0(relative_risk * t) from the baseline.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        rr = params["relative_risk"]
+        return torch.log(rr) + self._baseline("log_hazard", rr * times)
+
+    def log_density(self, params, times):
+        r"""Return log(relative_risk) + log f0(relative_risk * t) from the baseline.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        rr = params["relative_risk"]
+        return torch.log(rr) + self._baseline("log_density", rr * times)
+
 
 class MixtureSurvivalModule(BaseSurvivalModule):
     r"""Mix component distributions with feature-dependent softmax weights.
@@ -2760,6 +3461,102 @@ class MixtureSurvivalModule(BaseSurvivalModule):
         """
         return self._average_baselines("expected_time", params)
 
+    def _logsumexp_baselines(self, mode, params, times):
+        r"""Compute log sum_k w_k exp(x_k) for a log mode x of the components.
+
+        Parameters
+        ----------
+        mode : str
+            Component log mode.
+        params : dict of str to torch.Tensor
+            Mixture weights and raw component parameter groups.
+        times : torch.Tensor
+            Shared or per-sample evaluation times.
+
+        Returns
+        -------
+        torch.Tensor
+            Log of the weighted sum of the component quantities.
+        """
+        log_components = torch.stack(
+            [baseline._evaluate(mode, params[name], times) for name, baseline in self.baselines.items()],
+            dim=0,
+        )
+        log_weights = safe_log(torch.transpose(params["weights"], 0, -1)).unsqueeze(-1)
+        return torch.logsumexp(log_weights + log_components, dim=0)
+
+    def log_failure(self, params, times):
+        r"""Return log sum_k w_k F_k(t) from the components' log failures.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self._logsumexp_baselines("log_failure", params, times)
+
+    def log_survival(self, params, times):
+        r"""Return log sum_k w_k S_k(t) from the components' log survivals.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self._logsumexp_baselines("log_survival", params, times)
+
+    def log_density(self, params, times):
+        r"""Return log sum_k w_k f_k(t) from the components' log densities.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self._logsumexp_baselines("log_density", params, times)
+
+    def log_hazard(self, params, times):
+        r"""Return log_density - log_survival.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        return self.log_density(params, times) - self.log_survival(params, times)
+
     # def median_time(self, params):
     # FIXME check if this is correct, I do not think that the mixture median is the average of the medians!
     #    return self._average_baselines("median_time", params)
@@ -2825,7 +3622,11 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
     hazards), and ``density`` :math:`=h_kS=f_k\prod_{j\neq k}S_j` (the
     subdensities). Training with
     :class:`survcraft.loss_modules.FullLikelihoodLoss` therefore never
-    integrates.
+    integrates. Their logarithms are built from the log modes of the cause
+    modules, so log-space overrides of those are used: ``log_survival``
+    :math:`=\sum_k\log S_k`, ``log_hazard`` :math:`=\log h_k`, and
+    ``log_density`` :math:`=\log h_k+\log S`. ``log_failure`` is the
+    logarithm of ``failure``.
 
     Only ``failure``, the cumulative incidence functions :math:`F_k`,
     requires a quadrature. It is evaluated on the sorted union of zero, the
@@ -2865,7 +3666,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
     name = "competing_risks"
     # products of the cause modules route per-sample times to them; failure
     # integrates on a grid and uses the shared-vector fallback
-    per_sample_modes = TIME_MODES - {"failure"}
+    per_sample_modes = TIME_MODES - {"failure", "log_failure"}
 
     def __init__(self, cause_modules, time_grid=None, n_grid=100, *args, **kwargs):
         r"""Initialize cause modules, parameter groups, and the integration grid.
@@ -3029,6 +3830,61 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
             Hazard of each cause module.
         """
         return self._stack_module_conditionals("hazard", params, times)
+
+    def log_survival(self, params, times):
+        r"""Return the log all-cause survival sum_k log S_k(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times on the module
+            device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Sum of the log survivals of the cause modules.
+        """
+        return self._stack_module_conditionals("log_survival", params, times).sum(dim=-1)
+
+    def log_hazard(self, params, times):
+        r"""Return the log cause-specific hazards log h_k(t) of the cause modules.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times on the module
+            device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times, n_causes)
+            Log hazard of each cause module.
+        """
+        return self._stack_module_conditionals("log_hazard", params, times)
+
+    def log_density(self, params, times):
+        r"""Return the log subdensities log h_k(t) + log S(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times on the module
+            device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times, n_causes)
+            Log density of observing cause k first at each time.
+        """
+        # summing logs avoids subtracting the possibly infinite log S_k
+        return self.log_hazard(params, times) + self.log_survival(params, times).unsqueeze(-1)
 
     def failure(self, params, times):
         r"""Return the cumulative incidence functions F_k(t) by product integration.

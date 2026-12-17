@@ -59,16 +59,29 @@ def test_full_likelihood_paths_agree_for_regular_predictions(module_cls, dtype, 
         torch.testing.assert_close(value, expected)
 
 
-def fixed_probabilities(mode, x, times, *, check_divergence):
-    """Return specified values as survival and single-cause hazard, independent of time.
+class FixedProbabilities(sm.BaseSurvivalModule):
+    """Use the raw parameter as survival and hazard, independent of time.
 
-    Serves shared times (n_times,) and per-sample times (n, m) alike."""
-    values = x.expand(-1, times.shape[-1])
-    return values if mode == "survival" else values.unsqueeze(-1)
+    Its log modes are the base defaults, so the loss sees their floor."""
+    per_sample_modes = sm.TIME_MODES
+
+    def __init__(self):
+        super().__init__([sm.FreeParameter("p")])
+
+    def survival(self, params, times):
+        return params["p"].expand(*params["p"].shape[:-1], times.shape[-1])
+
+    hazard = survival
+
+
+def fixed_probabilities(mode, x, times, *, check_divergence):
+    """Evaluate FixedProbabilities, keeping NaN and out-of-range values as given."""
+    return FixedProbabilities()(mode, x, times)
 
 
 @pytest.mark.parametrize("probabilities,expected", [
-    # zero and below-floor values are penalized at the floor: twice (h and S)
+    # zero and below-floor values are penalized at the floor of the default
+    # log modes: twice (h and S)
     # for the two events, once (S) for the two censored samples
     ([0.0] * 4, -1.5 * math.log(1e-12)),
     ([1e-20] * 4, -1.5 * math.log(1e-12)),

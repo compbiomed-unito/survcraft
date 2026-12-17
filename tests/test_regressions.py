@@ -42,7 +42,6 @@ def test_partial_likelihood_implementations(whas500_data):
         x,
         event,
         time,
-        epsilon=torch.tensor(1e-12),
     )
 
     torch.testing.assert_close(vec, slow, atol=1e-6, rtol=1e-6)
