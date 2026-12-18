@@ -125,6 +125,8 @@ def test_two_component_mixture_matches_weighted_baselines(sequence_class):
         first = baseline(mode, first_raw, t)
         second = baseline(mode, second_raw, t)
         w = weights if t is None else weights.unsqueeze(-1)
+        if mode in sm.CAUSE_MODES:
+            w = w.unsqueeze(-1)  # unit cause axis of single-risk modules
         expected = w[:, 0] * first + w[:, 1] * second
         torch.testing.assert_close(mixture(mode, mixture_raw, t), expected)
     mixture("survival", mixture_raw, times).sum().backward()
@@ -159,7 +161,7 @@ def test_valid_step_breaks_construct(breaks):
 @pytest.mark.parametrize("event, time, message", [
     (None, [1, 2], "both"), ([True], None, "both"),
     ([True, False], [1], "matching"), ([[True]], [[1]], "one-dimensional"),
-    ([1, 0], [1, 2], "boolean"),
+    ([1.0, 0.0], [1, 2], "boolean"), ([1, -1], [1, 2], "nonnegative integer"),
     ([True, True], [np.nan, 2], "finite nonnegative"),
     ([True, True], [np.inf, 2], "finite nonnegative"),
     ([True, True], [-1, 2], "finite nonnegative"),
@@ -272,3 +274,14 @@ def test_predictor_rejects_simulation_only_adapters(options, path, entry_point):
     assert path in str(error.value)
     if entry_point != "warm_start":
         assert not hasattr(predictor, "model_")
+
+
+def test_divergence_report_with_per_sample_times():
+    import torch
+    from survcraft import adapters as ad, survival_modules as sm
+    model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
+    times = torch.tensor([[0.5, 0.7], [1.5, 1.7], [2.5, 2.7]])
+    preds = torch.ones(3, 2, 2)  # per-sample times with a cause axis
+    preds[1, 0, 1] = float("nan")
+    with pytest.raises(ValueError, match=r"for 1 samples at 1 times \(1.5\)"):
+        model._check_tensor(preds, "hazard", times=times, check_divergence="raise")

@@ -32,7 +32,7 @@ import math
 import functools
 
 
-CheckDivergence = Literal["warn", "raise", "skip", "no"]
+CheckDivergence = Literal["warn", "raise", "no"]
 TensorPrediction = Union[Tensor, dict[str, Tensor]]
 ArrayPrediction = Union[numpy.ndarray, dict[str, numpy.ndarray]]
 Method = TypeVar("Method", bound=Callable[..., Any])
@@ -52,6 +52,7 @@ __all__ = [
     "ProportionalHazardSurvivalAdapter",
     "AcceleratedFailureTimeSurvivalAdapter",
     "MixtureSurvivalAdapter",
+    "CompetingRisksSurvivalAdapter",
     "FractalNoiseSurvivalAdapter",
     "SurvivalEstimator",
     "SurvivalPredictor",
@@ -104,6 +105,25 @@ def _validate_time_grid(values: ArrayLike, *, name: str) -> numpy.ndarray:
     if not (grid[1:] > grid[:-1]).all():
         raise ValueError(f"{name} must remain strictly increasing after float32 conversion")
     return grid
+
+
+def _is_valid_event(event: numpy.ndarray) -> bool:
+    r"""Check that events are boolean indicators or nonnegative integer cause codes.
+
+    Parameters
+    ----------
+    event : numpy.ndarray
+        Event vector to check.
+
+    Returns
+    -------
+    bool
+        True for a boolean array (True = event, False = censored), or for an
+        integer array with values >= 0 (0 = censored, k >= 1 = event of cause k).
+    """
+    return event.dtype == numpy.bool_ or (
+        event.dtype.kind in "iu" and bool((event >= 0).all())
+    )
 
 
 # Input modules
@@ -274,9 +294,12 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
     See :class:`survcraft.survival_modules.BaseSurvivalModule` for raw and
     processed parameter shapes and prediction modes. Construction neither
     fits the module nor moves it to a device. Outcomes are boolean event
-    indicators and finite nonnegative times; both may be omitted for
-    simulation. Outcome-dependent adapters then use their documented
-    fallbacks. Nested adapters are recursively constructed by ``param_funcs``.
+    indicators or nonnegative integer cause codes (0 = censored, k >= 1 =
+    event of cause k), and finite nonnegative times; both may be omitted for
+    simulation. Unless ``competing_events`` is True, integer codes are
+    collapsed to the all-cause indicator ``event > 0`` before preprocessing.
+    Outcome-dependent adapters then use their documented fallbacks. Nested
+    adapters are recursively constructed by ``param_funcs``.
     """
     @property
     @abstractmethod
@@ -292,6 +315,10 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
 
     simulation_only: ClassVar[bool] = False
 
+    # if True, param_funcs receive integer cause codes unchanged; otherwise
+    # they receive the boolean all-cause indicator
+    competing_events: ClassVar[bool] = False
+
     # functions to be applied to parameters for preprocessing before passing it to the torch module (for instance for arrays that needs to be converted to tensors or for derived modules that need to initialized their submodules)
     param_funcs: ClassVar[
         dict[str, Callable[[Any, Optional[numpy.ndarray], Optional[numpy.ndarray]], Any]]
@@ -304,8 +331,9 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
 
         Parameters
         ----------
-        event : array-like of bool, shape (n_samples,), or None
-            True for observed events, False for right censoring.
+        event : array-like of bool or int, shape (n_samples,), or None
+            True for observed events, False for right censoring; or integer
+            cause codes, 0 for right censoring and k >= 1 for cause k.
         time : array-like, shape (n_samples,), or None
             Finite nonnegative observed event or censoring times.
 
@@ -326,8 +354,11 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
             event, time = numpy.asarray(event), numpy.asarray(time)
             if event.ndim != 1 or time.ndim != 1 or event.shape != time.shape:
                 raise ValueError("event and time must be matching one-dimensional arrays")
-            if event.dtype != numpy.bool_:
-                raise ValueError("event must be a boolean array")
+            if not _is_valid_event(event):
+                raise ValueError("event must be a boolean array or nonnegative integer cause codes")
+            if not self.competing_events:
+                # single-risk adapters see any cause as an event
+                event = event > 0
             if (
                 time.dtype.kind not in "iuf"
                 or not numpy.isfinite(time).all()
@@ -659,6 +690,139 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
         "baselines": preprocess_baselines,
     }
 
+
+@dataclass
+class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
+    r"""Build a competing-risks model from independent cause modules.
+
+    Parameters
+    ----------
+    cause_modules : sequence of BaseSurvivalAdapter, optional
+        At least two cause-module factories in cause order: ``cause_modules[k]`` models
+        event code ``k + 1``. Defaults to two WeibullSurvivalAdapter instances.
+    time_grid : int, array-like or None, default=100
+        Grid used to integrate the cumulative incidence functions. An integer
+        ``n`` requests the quantiles ``linspace(0, 1, n)`` of all observed
+        times (events of every cause and censoring), with zero added and
+        duplicates removed. An array is used as an explicit zero-based,
+        strictly increasing grid. None, or an integer without outcomes, lets
+        the module build an equally spaced grid up to the requested times at
+        each call.
+
+    Raises
+    ------
+    ValueError
+        If fewer than two cause modules are supplied, an event code exceeds the
+        number of cause modules, or a valid grid cannot be built.
+
+    Notes
+    -----
+    Uses :class:`BaseSurvivalAdapter` with ``competing_events = True``:
+    outcomes are integer cause codes (0 = censored, k >= 1 = cause k), and a
+    boolean indicator is read as codes 0/1. Each cause module is constructed with
+    the boolean indicator ``event == k + 1``, so outcome-dependent cause modules
+    such as StepExpSurvivalAdapter use the event times of their own cause,
+    with censoring and the other causes treated as censored. Such cause modules
+    fail to build if their cause has no observed events.
+
+    The integration grid only affects the ``failure`` mode (the cumulative
+    incidence functions), which is not used by the likelihood loss. Requested times outside the grid are still handled,
+    since they are added to the integration nodes, but with coarser steps.
+    See :class:`survcraft.survival_modules.CompetingRisksSurvivalModule` for
+    formulas and raw parameter ordering.
+    """
+    cause_modules: Sequence[BaseSurvivalAdapter] = field(
+        default_factory=lambda: [WeibullSurvivalAdapter() for _ in range(2)]
+    )
+    time_grid: Union[int, ArrayLike, None] = 100
+
+    competing_events: ClassVar[bool] = True
+
+    @staticmethod
+    def preprocess_cause_modules(
+        cause_modules: Sequence[BaseSurvivalAdapter],
+        event: Optional[numpy.ndarray],
+        time: Optional[numpy.ndarray],
+    ) -> list[survival_modules.BaseSurvivalModule]:
+        r"""Construct each cause module from the outcomes of its own cause.
+
+        Parameters
+        ----------
+        cause_modules : sequence of BaseSurvivalAdapter
+            At least two cause-module factories in cause order.
+        event : numpy.ndarray of bool or int, or None
+            Validated cause codes; module k receives ``event == k + 1``.
+        time : numpy.ndarray or None
+            Matching observed times, shared by all cause modules.
+
+        Returns
+        -------
+        list of survcraft.survival_modules.BaseSurvivalModule
+            Fresh cause modules in cause order.
+
+        Raises
+        ------
+        ValueError
+            If fewer than two cause modules are supplied, an event code exceeds the
+            number of cause modules, or a cause module fails to build.
+        """
+        if len(cause_modules) < 2:
+            raise ValueError("cause_modules must be a sequence of at least two survival adapter instances")
+        if event is not None and event.max(initial=0) > len(cause_modules):
+            raise ValueError(f"event codes go up to {event.max()} but only {len(cause_modules)} cause modules are defined")
+        return [
+            cause_module.get_module(None if event is None else event == k + 1, time)
+            for k, cause_module in enumerate(cause_modules)
+        ]
+
+    @staticmethod
+    def preprocess_time_grid(
+        time_grid: Union[int, ArrayLike, None],
+        event: Optional[numpy.ndarray],
+        time: Optional[numpy.ndarray],
+    ) -> Optional[Tensor]:
+        r"""Convert an explicit grid or observed-time quantiles to a float32 grid.
+
+        Parameters
+        ----------
+        time_grid : int, array-like or None
+            Grid specification described in :class:`CompetingRisksSurvivalAdapter`.
+        event : numpy.ndarray or None
+            Validated cause codes; unused, since every observed time counts.
+        time : numpy.ndarray or None
+            Observed times whose quantiles define the grid.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_grid,), or None
+            Zero-based, finite, strictly increasing grid on the CPU, or None
+            for the per-call grid of the module.
+
+        Raises
+        ------
+        ValueError
+            If the specification is invalid or yields fewer than two points.
+        """
+        if time_grid is None:
+            return None
+        if isinstance(time_grid, (int, numpy.integer)):
+            if time_grid < 2:
+                raise ValueError("time_grid count must be at least two")
+            if time is None:
+                return None  # no data scale: the module adapts the grid to each call
+            # quantiles concentrate nodes where data are; zero is the integration origin
+            quantiles = numpy.linspace(0.0, 1.0, time_grid)
+            grid = numpy.unique(numpy.concatenate([[0.0], numpy.quantile(time, quantiles)]))
+        else:
+            grid = time_grid
+        return torch.tensor(_validate_time_grid(grid, name="time_grid"))
+
+    module_class = survival_modules.CompetingRisksSurvivalModule
+    param_funcs = {
+        "cause_modules": preprocess_cause_modules,
+        "time_grid": preprocess_time_grid,
+    }
+
 def shape2str(x: Union[Tensor, numpy.ndarray]) -> str:
     r"""Format tensor or array dimensions for diagnostics.
 
@@ -675,7 +839,7 @@ def shape2str(x: Union[Tensor, numpy.ndarray]) -> str:
     return 'x'.join(map(str, x.shape))
 
 
-check_divergence_values: tuple[CheckDivergence, ...] = "warn", "raise", "skip", "no"
+check_divergence_values: tuple[CheckDivergence, ...] = "warn", "raise", "no"
 class TorchModel(torch.nn.Module):
     r"""Compose a feature map and a survival distribution module.
 
@@ -765,7 +929,7 @@ class TorchModel(torch.nn.Module):
         name : str
             Tensor description for diagnostics.
         times : torch.Tensor, optional
-            Scalar or vector of associated prediction times.
+            Scalar, vector, or (n_samples, m) per-sample prediction times.
         context : mapping, optional
             Additional diagnostic values attached to a raised exception.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -794,9 +958,17 @@ class TorchModel(torch.nn.Module):
                     if times.ndim == 0:
                         bad_sample_num = x_fail.sum()
                         bad_times = times.reshape(1)
+                    elif times.ndim == 2:
+                        # per-sample times: reduce any cause axis, then read
+                        # the times of the failing (sample, time) pairs
+                        pair_fail = x_fail.reshape(times.shape + (-1,)).any(dim=-1)
+                        bad_sample_num = pair_fail.any(dim=1).sum()
+                        bad_times = times[pair_fail].unique()
                     else:
-                        bad_sample_num = (x_fail.any(dim=1)).sum()
-                        bad_times = times[x_fail.any(dim=0)]
+                        # reduce any cause axis to the failing (sample, time) pairs
+                        pair_fail = x_fail.reshape(x_fail.shape[0], len(times), -1).any(dim=-1)
+                        bad_sample_num = pair_fail.any(dim=1).sum()
+                        bad_times = times[pair_fail.any(dim=0)]
                     bad_time_head = ', '.join(map(str, bad_times[:5].tolist()))
                     if len(bad_times) > 5: bad_time_head += '...'
                     desc += f", for {bad_sample_num} samples at {len(bad_times)} times ({bad_time_head})"
@@ -819,11 +991,12 @@ class TorchModel(torch.nn.Module):
             Prediction mode from :class:`SurvivalEstimator`.
         x : torch.Tensor, shape (n_samples, n_features)
             Features on the model device.
-        times : torch.Tensor, scalar or shape (n_times,), optional
-            Shared evaluation times for time-dependent modes.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
+        times : torch.Tensor, scalar, shape (n_times,) or (n_samples, m), optional
+            Shared evaluation times for time-dependent modes, or per-sample
+            times (row i for sample i); see
+            :class:`survcraft.survival_modules.BaseSurvivalModule`.
+        check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy for non-finite raw parameters and predictions.
-            Individual skipping is handled by losses; "skip" disables checks here.
 
         Returns
         -------
@@ -853,6 +1026,10 @@ class TorchModel(torch.nn.Module):
             if mode == "params":
                 for name, values in preds.items():
                     self._check_tensor(values, name=f"params[{name}]", context={"raw_params": params}, check_divergence=check_divergence)
+            elif mode == "survival_and_density":
+                # a (survival, density, hazard) triple: check each element
+                for name, values in zip(survival_modules.JOINT_OUTPUTS, preds):
+                    self._check_tensor(values, name=f"{mode}[{name}]", times=times, context={"raw_params": params}, check_divergence=check_divergence)
             else:
                 self._check_tensor(preds, name=mode, times=times, context={"raw_params": params}, check_divergence=check_divergence)
 
@@ -912,10 +1089,11 @@ class SurvivalEstimator(BaseEstimator):
         is randomly chosen and cached on first use, not distributed across.
     verbose : int, default=0
         Training output level: 0 is quiet, 1 periodic, 2 per epoch, 3 per batch.
-    check_divergence : {'raise', 'warn', 'skip', 'no'}, default='raise'
-        Policy passed to losses and model prediction calls. Skip omits
-        individuals with non-finite predictions within losses; prediction
-        calls preserve all rows and disable checks for this policy.
+    check_divergence : {'raise', 'warn', 'no'}, default='raise'
+        Policy passed to losses and model prediction calls: raise or warn on
+        non-finite raw parameters, predictions and training losses, or
+        disable the checks for no. Under warn, a training batch with a
+        non-finite loss is dropped.
 
     Attributes
     ----------
@@ -937,6 +1115,10 @@ class SurvivalEstimator(BaseEstimator):
     exactly two scalar fields: boolean event first, finite nonnegative time
     second. Field names are arbitrary. True means an observed event; False
     means right censoring. ``train`` accepts separate outcome vectors.
+    For competing risks the event field holds nonnegative integer cause codes:
+    0 means right censoring and k >= 1 an event of cause k. Boolean events
+    become boolean tensors and integer codes int64 tensors. Single-risk
+    adapters and losses use the all-cause indicator ``event > 0``.
 
     Time-dependent modes are ``failure``, ``survival``, ``density``, and
     ``hazard``. A shared time vector gives ``(n_samples, n_times)`` outputs;
@@ -1046,8 +1228,8 @@ class SurvivalEstimator(BaseEstimator):
         ----------
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric feature matrix.
-        event : numpy.ndarray of bool, shape (n_samples,)
-            Observed-event indicators.
+        event : numpy.ndarray of bool or int, shape (n_samples,)
+            Observed-event indicators or nonnegative integer cause codes.
         time : numpy.ndarray, shape (n_samples,), optional
             Required observed times; the None path is unimplemented.
         device : str or torch.device, optional
@@ -1056,7 +1238,7 @@ class SurvivalEstimator(BaseEstimator):
         Returns
         -------
         tuple of torch.Tensor
-            Float32 features, boolean events, and float32 times.
+            Float32 features, boolean or int64 events, and float32 times.
 
         Raises
         ------
@@ -1083,12 +1265,15 @@ class SurvivalEstimator(BaseEstimator):
                 warnings.warn(f'Found {ztime.sum()} ({ztime.mean():.2%}) times equal to zero, these can cause problem in training for some survival modules (e.g. Weibull)')
 
             assert X.shape[0] == time.shape[0]
-            assert event.dtype == bool, (
-                "event is not boolean, perhaps we should accept 0/1 arrays? numpy.unique(event)="
+            assert _is_valid_event(event), (
+                "event must be boolean or nonnegative integer cause codes, numpy.unique(event)="
                 + str(numpy.unique(event))
             )
             assert all(time >= 0.0)
-            event_t = self._tensor(event, dtype=torch.bool, device=device)
+            # boolean indicators stay boolean; cause codes become int64 for indexing
+            event_t = self._tensor(
+                event, dtype=torch.bool if event.dtype == bool else torch.long, device=device
+            )
             time_t = self._tensor(time, device=device)
         X_t = self._tensor(X, device=device)
         return X_t, event_t, time_t
@@ -1192,7 +1377,7 @@ class SurvivalEstimator(BaseEstimator):
 
         Parameters
         ----------
-        mode : {'failure', 'survival', 'density', 'hazard', 'expected_time', 'median_time', 'risk', 'params'}
+        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'expected_time', 'median_time', 'risk', 'params'}
             Distribution quantity to evaluate; see :class:`SurvivalEstimator`.
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following the shared estimator contract.
@@ -1202,10 +1387,15 @@ class SurvivalEstimator(BaseEstimator):
 
         Returns
         -------
-        numpy.ndarray or dict of str to numpy.ndarray
+        numpy.ndarray, tuple or dict of str to numpy.ndarray
             A matrix ``(n_samples, n_times)`` for a time vector, a vector
             ``(n_samples,)`` for a scalar time or summary, or named parameter
-            arrays ``(n_samples, group_width)`` for ``params``.
+            arrays ``(n_samples, group_width)`` for ``params``. For models with
+            K > 1 causes, ``failure`` (the cumulative incidence functions),
+            ``density`` (subdensities) and ``hazard`` (cause-specific hazards)
+            have a trailing axis of length K, while ``survival`` is the
+            all-cause survival. ``survival_and_density`` returns the tuple
+            (survival, density, hazard).
 
         Raises
         ------
@@ -1237,8 +1427,15 @@ class SurvivalEstimator(BaseEstimator):
                 )
         if mode == 'params':
             return {k: p.detach().cpu().numpy() for k, p in result.items()}
-        else:
-            return result.detach().cpu().numpy()
+        # single-risk models: drop the unit cause axis of the cause modes
+        squeeze = getattr(self.model_.survival_module, "n_causes", 1) == 1
+        def to_numpy(name, r):
+            if squeeze and name in survival_modules.CAUSE_MODES:
+                r = r.squeeze(-1)
+            return r.detach().cpu().numpy()
+        if mode == "survival_and_density":
+            return tuple(to_numpy(name, r) for name, r in zip(survival_modules.JOINT_OUTPUTS, result))
+        return to_numpy(mode, result)
 
     def plot(self, X: numpy.ndarray, max_time: Optional[float] = None) -> None:
         r"""Create plots of failure, survival, density, and hazard.
@@ -1290,10 +1487,11 @@ class SurvivalPredictor(SurvivalEstimator):
         is randomly chosen and cached on first use, not distributed across.
     verbose : int, default=0
         Training output level: 0 is quiet, 1 periodic, 2 per epoch, 3 per batch.
-    check_divergence : {'raise', 'warn', 'skip', 'no'}, default='raise'
-        Policy passed to losses and model prediction calls. Skip omits
-        individuals with non-finite predictions within losses; prediction
-        calls preserve all rows and disable checks for this policy.
+    check_divergence : {'raise', 'warn', 'no'}, default='raise'
+        Policy passed to losses and model prediction calls: raise or warn on
+        non-finite raw parameters, predictions and training losses, or
+        disable the checks for no. Under warn, a training batch with a
+        non-finite loss is dropped.
     batch_size : int, default=256
         Training and validation mini-batch size.
     bulk_batching : bool, default=True
@@ -1346,8 +1544,11 @@ class SurvivalPredictor(SurvivalEstimator):
         Cached device, created on first device use.
     train_history_ : list of tuple
         Each recorded epoch contains a NumPy vector of usable batch losses
-        and a dict of test loss names to Python floats. Reset when the model
-        is rebuilt; populated only when history=True.
+        and a dict of test loss values (Python floats) keyed by
+        :meth:`survcraft.loss_modules.BaseSurvivalLoss.history_key`: the class
+        name, followed by the non-default objective arguments if any (e.g.
+        ``"FullLikelihoodLoss(censoring_alpha=0.5)"``). Reset when the model is rebuilt;
+        populated only when history=True.
 
     Notes
     -----
@@ -1452,7 +1653,8 @@ class SurvivalPredictor(SurvivalEstimator):
         Parameters
         ----------
         y : numpy.ndarray, shape (n_samples,)
-            Exactly two scalar fields: boolean event, then real numeric time.
+            Exactly two scalar fields: boolean event or nonnegative integer
+            cause code, then real numeric time.
         name : str
             Argument name used in diagnostics.
 
@@ -1472,13 +1674,56 @@ class SurvivalPredictor(SurvivalEstimator):
         if names is None or len(names) != 2:
             raise ValueError(f"{name} must have exactly two fields: event first, time second")
         event, time = y[names[0]], y[names[1]]
-        if event.ndim != 1 or event.dtype != numpy.bool_:
-            raise ValueError(f"{name}'s first field must contain scalar boolean events")
+        if event.ndim != 1 or not _is_valid_event(event):
+            raise ValueError(f"{name}'s first field must contain scalar boolean events or nonnegative integer cause codes")
         if time.ndim != 1 or time.dtype.kind not in "iuf":
             raise ValueError(f"{name}'s second field must contain scalar real numeric times")
         if not numpy.isfinite(time).all() or (time < 0).any():
             raise ValueError(f"{name}'s times must be finite nonnegative numbers")
         return event.copy(), time.copy()
+
+    def _prepare_cause_codes(self, event: numpy.ndarray, name: str) -> numpy.ndarray:
+        r"""Validate cause codes against the model and put them in canonical form.
+
+        Parameters
+        ----------
+        event : numpy.ndarray of bool or int, shape (n_samples,)
+            Observed-event indicators or nonnegative integer cause codes.
+        name : str
+            Argument name used in diagnostics.
+
+        Returns
+        -------
+        numpy.ndarray of bool or int, shape (n_samples,)
+            ``event`` unchanged for multi-cause models and boolean events;
+            for single-cause models, the all-cause indicator ``event > 0``.
+
+        Raises
+        ------
+        ValueError
+            If the model has several causes and a code exceeds their number.
+
+        Notes
+        -----
+        Runs on the host arrays before training, so that losses never need a
+        device-to-host readback to validate codes. With one cause every event
+        is an event of that cause, for any loss, so integer codes are
+        collapsed here: the losses then never receive a code larger than the
+        number of causes. The rule depends only on the model, not on the loss,
+        which may be a combination or a custom callable.
+        """
+        n_causes = getattr(self.model_.survival_module, "n_causes", 1)
+        event = numpy.asarray(event)
+        if event.dtype == numpy.bool_:
+            return event
+        if n_causes == 1:
+            # single cause: any positive code is the (only) event
+            return event > 0
+        if event.max(initial=0) > n_causes:
+            raise ValueError(
+                f"{name} codes go up to {event.max()} but the model has {n_causes} causes"
+            )
+        return event
 
     def fit(
         self,
@@ -1494,7 +1739,8 @@ class SurvivalPredictor(SurvivalEstimator):
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following :class:`SurvivalEstimator`.
         y : numpy.ndarray, shape (n_samples,)
-            Structured target with boolean event first and numeric time second;
+            Structured target with boolean event (or integer cause code) first
+            and numeric time second;
             field names are arbitrary. Times must be finite and nonnegative.
         X_test : numpy.ndarray, optional
             Features for optional test-loss history.
@@ -1555,8 +1801,9 @@ class SurvivalPredictor(SurvivalEstimator):
         ----------
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric feature matrix.
-        event : numpy.ndarray of bool, shape (n_samples,)
-            True for observed events, False for right censoring.
+        event : numpy.ndarray of bool or int, shape (n_samples,)
+            True for observed events, False for right censoring; or integer
+            cause codes, 0 for right censoring and k >= 1 for cause k.
         time : numpy.ndarray, shape (n_samples,)
             Finite nonnegative event or censoring times. Zero times trigger a
             warning because some distributions are singular there.
@@ -1566,8 +1813,10 @@ class SurvivalPredictor(SurvivalEstimator):
         test_data : tuple of numpy.ndarray, optional
             ``(X_test, event_test, time_test)`` for test-loss history.
         test_losses : sequence of survcraft.loss_modules.BaseSurvivalLoss, optional
-            Test objectives; defaults to the training loss. Recorded by class
-            name, so duplicate classes overwrite earlier entries.
+            Test objectives; defaults to the training loss. Recorded under
+            their ``history_key()`` (class name plus non-default objective
+            arguments; class name for custom callables), so only identically
+            configured objectives overwrite each other.
 
         Returns
         -------
@@ -1581,7 +1830,8 @@ class SurvivalPredictor(SurvivalEstimator):
             simulation-only, times are negative, module construction fails,
             or prediction divergence violates the policy.
         AssertionError
-            If sample counts do not match or event dtype is not boolean.
+            If sample counts do not match or events are neither boolean nor
+            nonnegative integer codes.
         FailedConvergence
             If every training batch in an epoch is skipped, or a non-finite
             training loss occurs with check_divergence="raise".
@@ -1617,6 +1867,12 @@ class SurvivalPredictor(SurvivalEstimator):
             # TODO move here loss compilation and optimizer (into self.loss_ and self.optimizer_) so that in warm start we keep them
             # what about test losses?
 
+        # Cause codes must not exceed the number of model causes, and are
+        # collapsed to event > 0 for single-cause models. Doing it here, once
+        # on the CPU arrays, spares the losses a device-to-host readback per
+        # batch; it also covers warm starts, whose model was built from other data.
+        event = self._prepare_cause_codes(event, "event")
+
         if isinstance(self.loss, Module):
             self.loss.to(self._get_device())
 
@@ -1644,12 +1900,22 @@ class SurvivalPredictor(SurvivalEstimator):
         # if test_data > 0 and test_data < 1: # could implement splitting
         if test_data is not None:
             assert len(test_data) == 3
-            X_test, event_test, time_test = self._validate_dataset(*test_data)
+            X_test, event_test, time_test = test_data
+            event_test = self._prepare_cause_codes(event_test, "test event")
+            X_test, event_test, time_test = self._validate_dataset(X_test, event_test, time_test)
             if test_losses is None:
                 test_losses = [self.loss]
             for lf in test_losses:
                 if isinstance(lf, Module):
                     lf.to(self._get_device())
+            # History keys describe each objective, including its non-default
+            # arguments (e.g. "FullLikelihoodLoss(censoring_alpha=0.5)"), so that losses of
+            # the same class with different arguments do not overwrite each other.
+            # Custom callables without history_key fall back to their class name.
+            test_loss_keys = [
+                lf.history_key() if hasattr(lf, "history_key") else lf.__class__.__name__
+                for lf in test_losses
+            ]
 
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay)
         training_loss = self.loss
@@ -1762,11 +2028,11 @@ class SurvivalPredictor(SurvivalEstimator):
                 self.model_.eval()
                 with torch.no_grad():
                     test_losses_vals = {
-                        lf.__class__.__name__: lf(
+                        key: lf(
                             self.model_, X_test, event_test, time_test,
                             check_divergence=self.check_divergence,
                         ).item()
-                        for lf in test_losses
+                        for key, lf in zip(test_loss_keys, test_losses)
                     }
 
             if self.history:
@@ -1838,10 +2104,11 @@ class SurvivalSimulator(SurvivalEstimator):
         is randomly chosen and cached on first use, not distributed across.
     verbose : int, default=0
         Training output level: 0 is quiet, 1 periodic, 2 per epoch, 3 per batch.
-    check_divergence : {'raise', 'warn', 'skip', 'no'}, default='raise'
-        Policy passed to losses and model prediction calls. Skip omits
-        individuals with non-finite predictions within losses; prediction
-        calls preserve all rows and disable checks for this policy.
+    check_divergence : {'raise', 'warn', 'no'}, default='raise'
+        Policy passed to losses and model prediction calls: raise or warn on
+        non-finite raw parameters, predictions and training losses, or
+        disable the checks for no. Under warn, a training batch with a
+        non-finite loss is dropped.
 
     Attributes
     ----------
@@ -1890,7 +2157,7 @@ class SurvivalSimulator(SurvivalEstimator):
 
         Parameters
         ----------
-        mode : {'failure', 'survival', 'density', 'hazard', 'expected_time', 'median_time', 'risk', 'params'}
+        mode : {'failure', 'survival', 'density', 'hazard', 'survival_and_density', 'expected_time', 'median_time', 'risk', 'params'}
             Distribution quantity to evaluate; see :class:`SurvivalEstimator`.
         X : numpy.ndarray, shape (n_samples, n_features)
             Numeric features following the shared estimator contract.
@@ -1900,10 +2167,15 @@ class SurvivalSimulator(SurvivalEstimator):
 
         Returns
         -------
-        numpy.ndarray or dict of str to numpy.ndarray
+        numpy.ndarray, tuple or dict of str to numpy.ndarray
             A matrix ``(n_samples, n_times)`` for a time vector, a vector
             ``(n_samples,)`` for a scalar time or summary, or named parameter
-            arrays ``(n_samples, group_width)`` for ``params``.
+            arrays ``(n_samples, group_width)`` for ``params``. For models with
+            K > 1 causes, ``failure`` (the cumulative incidence functions),
+            ``density`` (subdensities) and ``hazard`` (cause-specific hazards)
+            have a trailing axis of length K, while ``survival`` is the
+            all-cause survival. ``survival_and_density`` returns the tuple
+            (survival, density, hazard).
 
         Notes
         -----
@@ -1957,7 +2229,8 @@ class SurvivalSimulator(SurvivalEstimator):
             self._init_model(X, None, None)
 
         # compute probability of event for each time (interval)
-        f = cast(numpy.ndarray, self.predict("failure", X, times))
+        # all-cause failure, also for competing-risks models
+        f = 1.0 - cast(numpy.ndarray, self.predict("survival", X, times))
         p = numpy.zeros_like(f)
         p[..., :-1] = f[..., 1:] - f[..., :-1]
         monot = f[..., 1:] >= f[..., :-1]

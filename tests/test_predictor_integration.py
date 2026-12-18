@@ -87,7 +87,8 @@ def build_discovered_loss(loss_cls):
             [lm.BrierLoss(), lm.PartialLikelihoodLoss()],
             torch.tensor([1.0, 0.1]),
         )
-    if issubclass(loss_cls, lm.ClassificationBatchTimesLoss):
+    # BrierLoss fixes its grid options (all unique event times)
+    if issubclass(loss_cls, lm.ClassificationBatchTimesLoss) and loss_cls is not lm.BrierLoss:
         return loss_cls(max_times=3, unique_times=True)
     return loss_cls()
 
@@ -95,6 +96,7 @@ def build_discovered_loss(loss_cls):
 EXPECTED_INCOMPATIBLE_COMBINATIONS = {
     (ad.LevySurvivalAdapter, lm.SquaredLoss),
     (ad.ProportionalHazardSurvivalAdapter, lm.SquaredLoss),
+    (ad.CompetingRisksSurvivalAdapter, lm.SquaredLoss),
 }
 
 
@@ -125,6 +127,8 @@ def test_predictor_fit_and_predict_with_all_discovered_trainable_modules(
     predictor.fit(X, y)
 
     pred = predictor.predict("failure", X[:8], times[:4])
-    assert pred.shape == (8, 4)
+    n_causes = predictor.model_.survival_module.n_causes
+    # competing-risks models return one cumulative incidence function per cause
+    assert pred.shape == ((8, 4) if n_causes == 1 else (8, 4, n_causes))
     assert np.isfinite(pred).all()
     assert ((pred >= 0.0) & (pred <= 1.0)).all()

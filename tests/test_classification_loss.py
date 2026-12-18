@@ -1,4 +1,4 @@
-"""Classification masking, individual skipping, and CUDA synchronization."""
+"""Classification masking and CUDA synchronization."""
 import pytest
 import torch
 
@@ -15,23 +15,14 @@ class FixedClassificationLoss(lm.ClassificationFixedTimesLoss):
 
 
 class PredictionTable(torch.nn.Module):
-    """Create bad outputs from finite logits without invalid upstream math."""
-    def __init__(self, dtype, device, invalid_value=None):
+    """Single-cause failure probabilities given by a trainable (4, 3) logit table."""
+    def __init__(self, dtype, device):
         super().__init__()
         self.logits = torch.nn.Parameter(torch.linspace(-2., 2., 12, dtype=dtype, device=device).reshape(4, 3))
-        self.invalid_value = invalid_value
 
     def forward(self, mode, x, times, *, check_divergence):
         assert mode == "failure"
-        preds = self.logits.sigmoid()
-        if self.invalid_value is not None:
-            invalid = torch.zeros_like(preds, dtype=torch.bool)
-            # The first NaN is in an uninformative pair: skip still removes
-            # the entire individual, including its other, informative pair.
-            invalid[1, 2] = True
-            invalid[2, 1] = True
-            preds = preds.masked_fill(invalid, self.invalid_value)
-        return preds
+        return self.logits.sigmoid().unsqueeze(-1)  # unit cause axis
 
 
 @pytest.fixture(params=["cpu", "cuda:0"])
@@ -43,32 +34,29 @@ def device(request):
 
 @pytest.mark.parametrize("criterion", [torch.nn.functional.mse_loss, torch.nn.functional.binary_cross_entropy], ids=["brier", "bce"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("invalid_value", [None, float("nan"), float("inf"), -float("inf")], ids=["finite", "nan", "inf", "negative-inf"])
 @pytest.mark.parametrize("gpu_mode", [False, True], ids=["indexed", "masked"])
-def test_classification_values_and_gradients_match_indexed_reference(device, criterion, dtype, invalid_value, gpu_mode):
-    model = PredictionTable(dtype, device, invalid_value)
+def test_classification_values_and_gradients_match_indexed_reference(device, criterion, dtype, gpu_mode):
+    model = PredictionTable(dtype, device)
     grid = torch.tensor([1., 2., 3.], dtype=dtype, device=device)
     times = torch.tensor([0.5, 1.5, 2.5, 4.], dtype=dtype, device=device)
     events = torch.tensor([True, False, True, False], device=device)
     x = torch.zeros((4, 1), dtype=dtype, device=device)
     loss = FixedClassificationLoss(grid, criterion, gpu_mode=gpu_mode)
-    actual = loss(model, x, events, times, check_divergence="skip")
+    actual = loss(model, x, events, times)
     actual_grad = torch.autograd.grad(actual, model.logits)[0]
 
-    preds = model("failure", x, grid, check_divergence="no")
-    retained = preds.isfinite().all(dim=1)
-    informative = ((times[:, None] > grid) | events[:, None]) & retained[:, None]
+    preds = model("failure", x, grid, check_divergence="no")[..., 0]
+    informative = (times[:, None] > grid) | events[:, None]
     labels = (times[:, None] <= grid) & events[:, None]
     expected = criterion(preds[informative], labels[informative].to(dtype))
     expected_grad = torch.autograd.grad(expected, model.logits)[0]
     torch.testing.assert_close(actual, expected)
     assert actual_grad.isfinite().all()
     torch.testing.assert_close(actual_grad, expected_grad)
-    assert (actual_grad[~retained] == 0).all()
 
 
 @pytest.mark.parametrize("criterion", [torch.nn.functional.mse_loss, torch.nn.functional.binary_cross_entropy], ids=["brier", "bce"])
-@pytest.mark.parametrize("policy", ["no", "warn", "raise", "skip"])
+@pytest.mark.parametrize("policy", ["no", "warn", "raise"])
 @pytest.mark.parametrize("gpu_mode", [False, True], ids=["indexed", "masked"])
 def test_uninformative_invalid_probabilities_never_reach_criterion(device, criterion, policy, gpu_mode):
     # These outcomes have no informative pairs at the final grid point.
@@ -93,7 +81,7 @@ def test_uninformative_invalid_probabilities_never_reach_criterion(device, crite
 
 
 @pytest.mark.parametrize("criterion", [torch.nn.functional.mse_loss, torch.nn.functional.binary_cross_entropy], ids=["brier", "bce"])
-@pytest.mark.parametrize("case", ["all-skipped", "no-informative-pairs", "empty-grid"])
+@pytest.mark.parametrize("case", ["no-informative-pairs", "empty-grid"])
 @pytest.mark.parametrize("gpu_mode", [False, True], ids=["indexed", "masked"])
 def test_empty_classification_objective_returns_nonfinite_loss(device, criterion, case, gpu_mode):
     grid = torch.tensor([] if case == "empty-grid" else [1., 2., 3.], device=device)
@@ -101,11 +89,10 @@ def test_empty_classification_objective_returns_nonfinite_loss(device, criterion
     times = torch.zeros(4, device=device)
 
     def model(mode, x, times, *, check_divergence):
-        value = float("nan") if case == "all-skipped" else 0.5
-        return torch.full((4, len(times)), value, device=device, requires_grad=True)
+        return torch.full((4, len(times), 1), 0.5, device=device, requires_grad=True)
 
     loss = FixedClassificationLoss(grid, criterion, gpu_mode=gpu_mode)(
-        model, torch.zeros((4, 1), device=device), events, times, check_divergence="skip")
+        model, torch.zeros((4, 1), device=device), events, times)
     assert loss.ndim == 0
     assert not loss.isfinite()
 
@@ -133,8 +120,8 @@ def test_batch_grid_preserves_event_selection_fallback_order_and_cap(device, eve
 
 @pytest.mark.parametrize("grid_kind", ["fixed", "all-batch-times"])
 @pytest.mark.parametrize("criterion", [torch.nn.functional.mse_loss, torch.nn.functional.binary_cross_entropy], ids=["brier", "bce"])
-def test_skip_reduction_has_no_dynamic_indexing_or_scalar_readback(device, criterion, grid_kind):
-    model = PredictionTable(torch.float32, device, float("nan"))
+def test_masked_reduction_has_no_dynamic_indexing_or_scalar_readback(device, criterion, grid_kind):
+    model = PredictionTable(torch.float32, device)
     grid = torch.tensor([1., 2., 3.], device=device)
     events = torch.tensor([True, False, True, False], device=device)
     times = torch.tensor([0.5, 1.5, 2.5, 4.], device=device)
@@ -145,7 +132,7 @@ def test_skip_reduction_has_no_dynamic_indexing_or_scalar_readback(device, crite
         loss_cls = lm.BrierBatchTimesLoss if criterion is torch.nn.functional.mse_loss else lm.BCEBatchTimesLoss
         loss = loss_cls(max_times=3, only_event_times=False, gpu_mode=True)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
-        value = loss(model, x, events, times, check_divergence="skip")
+        value = loss(model, x, events, times, check_divergence="no")
         value.backward()
     operations = {e.key for e in prof.key_averages()}
     assert "aten::nonzero" not in operations
@@ -156,9 +143,8 @@ def test_skip_reduction_has_no_dynamic_indexing_or_scalar_readback(device, crite
 
 @pytest.mark.parametrize("criterion", [torch.nn.functional.mse_loss, torch.nn.functional.binary_cross_entropy], ids=["brier", "bce"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("invalid_value", [None, float("nan"), float("inf")], ids=["finite", "nan", "inf"])
-def test_classification_cpu_and_gpu_paths_match_values_and_gradients(device, criterion, dtype, invalid_value):
-    model = PredictionTable(dtype, device, invalid_value)
+def test_classification_cpu_and_gpu_paths_match_values_and_gradients(device, criterion, dtype):
+    model = PredictionTable(dtype, device)
     grid = torch.tensor([1., 2., 3.], dtype=dtype, device=device)
     events = torch.tensor([True, False, True, False], device=device)
     times = torch.tensor([0.5, 1.5, 2.5, 4.], dtype=dtype, device=device)
@@ -167,7 +153,7 @@ def test_classification_cpu_and_gpu_paths_match_values_and_gradients(device, cri
     for gpu_mode in [False, True]:
         loss = FixedClassificationLoss(grid, criterion, gpu_mode=gpu_mode)
         assert loss.gpu is gpu_mode
-        value = loss(model, x, events, times, check_divergence="skip")
+        value = loss(model, x, events, times)
         values.append(value)
         gradients.append(torch.autograd.grad(value, model.logits)[0])
     torch.testing.assert_close(values[0], values[1])

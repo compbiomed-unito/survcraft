@@ -36,13 +36,13 @@ def test_weibull_probabilities_have_finite_parameter_gradients(dtype, mode, valu
 def test_weibull_zero_and_capped_tail_have_zero_parameter_gradients(mode):
     module = sm.WeibullSurvivalModule()
     raw = torch.zeros((1, 2), requires_grad=True)
-    zero = module(mode, raw, torch.tensor(0.0))
+    zero = module(mode, raw, torch.tensor(0.0)).reshape(1)  # failure has a unit cause axis
     zero.sum().backward()
     torch.testing.assert_close(zero, torch.tensor([1.0 if mode == "survival" else 0.0]))
     torch.testing.assert_close(raw.grad, torch.zeros_like(raw))
 
     raw.grad = None
-    tail = module(mode, raw, torch.tensor(1e10))
+    tail = module(mode, raw, torch.tensor(1e10)).reshape(1)
     tail.sum().backward()
     expected = torch.exp(torch.tensor(-20.0))
     if mode == "failure":

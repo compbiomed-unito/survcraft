@@ -62,14 +62,14 @@ def test_nonfinite_time_predictions_have_correct_diagnostics(policy, scalar):
         context = caught.value.args[1]
         assert context["tensor_name"] == "hazard"
         torch.testing.assert_close(context["times"], times)
-        assert context["tensor_values"].shape == ((2,) if scalar else (2, 2))
+        assert context["tensor_values"].shape == ((2, 1) if scalar else (2, 2, 1))
     else:
         if policy == "warn":
             with pytest.warns(UserWarning, match=message):
                 result = model("hazard", raw, times, check_divergence=policy)
         else:
             result = model("hazard", raw, times, check_divergence=policy)
-        assert result.shape == ((2,) if scalar else (2, 2))
+        assert result.shape == ((2, 1) if scalar else (2, 2, 1))
         assert torch.isinf(result).sum() == 1
 
 

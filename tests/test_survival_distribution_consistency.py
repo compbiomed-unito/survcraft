@@ -23,6 +23,10 @@ MODULE_DEFAULTS = {
     sm.MixtureSurvivalModule: {
         "baselines": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
     },
+    sm.CompetingRisksSurvivalModule: {
+        "cause_modules": [sm.ExponentialSurvivalModule(), sm.WeibullSurvivalModule()],
+        "time_grid": STEP_EXP_BREAKS,
+    },
     sm.FractalNoiseSurvivalModule: {
         "seed": 0,
     },
@@ -58,11 +62,15 @@ def raw_params_for(module):
 
 
 def time_outputs(module):
+    # (n, K, T) for every mode, keeping time last: cause modes have a cause
+    # axis, the all-cause survival a unit one
     raw_params = raw_params_for(module)
-    return {
-        mode: module(mode, raw_params, TIMES)
-        for mode in ("failure", "survival", "density", "hazard")
+    outputs = {
+        mode: module(mode, raw_params, TIMES).movedim(-1, 1)
+        for mode in ("failure", "density", "hazard")
     }
+    outputs["survival"] = module("survival", raw_params, TIMES).unsqueeze(1)
+    return outputs
 
 
 def centered_failure_derivative(failure):
@@ -87,8 +95,9 @@ def test_survival_and_failure_are_complements(module_cls):
 
     assert torch.isfinite(outputs["survival"]).all()
     assert torch.isfinite(outputs["failure"]).all()
+    # S + sum_k F_k = 1
     torch.testing.assert_close(
-        outputs["survival"] + outputs["failure"],
+        outputs["survival"] + outputs["failure"].sum(dim=1, keepdim=True),
         torch.ones_like(outputs["survival"]),
         atol=1e-6,
         rtol=1e-6,
@@ -125,7 +134,7 @@ def test_hazard_matches_density_over_survival(module_cls):
     survival = outputs["survival"]
     density = outputs["density"]
     hazard = outputs["hazard"]
-    mask = survival > 1e-5
+    mask = (survival > 1e-5).expand_as(hazard)
 
     assert torch.isfinite(density).all()
     assert torch.isfinite(hazard).all()

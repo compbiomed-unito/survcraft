@@ -192,6 +192,26 @@ class SoftmaxParameter(SurvivalParameter):
 
 
 # TODO explore if we can in someway automate batch handling, maybe with functorch or torch.vmap?
+# Modes evaluated at times. With per-sample times of shape (n_samples, m),
+# each sample is evaluated only at its own m times (see BaseSurvivalModule).
+TIME_MODES = frozenset({
+    "failure", "survival", "density", "hazard", "survival_and_density",
+})
+
+# survival_and_density returns this triple of quantities, each shaped, checked
+# and clamped like the mode of the same name
+JOINT_OUTPUTS = ("survival", "density", "hazard")
+
+# outputs carrying a trailing cause axis of length n_causes in forward;
+# the all-cause survival has none
+CAUSE_MODES = frozenset({"failure", "density", "hazard"})
+
+
+def _map_outputs(fn, ret):
+    r"""Apply fn to a prediction, or to each element of a joint prediction."""
+    return tuple(fn(r) for r in ret) if isinstance(ret, tuple) else fn(ret)
+
+
 class BaseSurvivalModule(torch.nn.Module):
     r"""Define parameter preprocessing and survival prediction contracts.
 
@@ -226,12 +246,26 @@ class BaseSurvivalModule(torch.nn.Module):
 
     ``failure``, ``survival``, ``density``, and ``hazard`` require a shared
     scalar or one-dimensional time tensor, returning ``(n_samples,)`` or
-    ``(n_samples, n_times)`` respectively. ``expected_time``, ``median_time``,
+    ``(n_samples, n_times)`` respectively, or **per-sample times** of shape
+    ``(n_samples, m)``, returning ``(n_samples, m)``: row i holds the times
+    at which sample i alone is evaluated. Per-sample times avoid the
+    ``(n_samples, n_samples * m)`` matrix of a shared vector, e.g. when each
+    sample is needed only at its own observed time (likelihoods, m = 1). ``expected_time``, ``median_time``,
     and ``risk`` require times=None and return ``(n_samples,)``. ``params``
     returns the transformed parameter dictionary. All tensors should have
     compatible floating dtypes and devices; this module performs no automatic
     input conversion or device transfer. Use ``module.to(device)`` to move
     registered parameters and buffers.
+
+    Per-sample times are served in one of two ways. Modes listed in the
+    class attribute ``per_sample_modes`` receive the ``(n_samples, m)`` times
+    directly, so their methods must broadcast parameter groups of shape
+    ``(n_samples, w)`` against them; this holds for formulas written
+    elementwise in (parameter, time), which then serve both layouts with the
+    same code. Other modes fall back to evaluating the shared vector of all
+    ``n_samples * m`` times and gathering each sample's own entries: always
+    correct, as costly as the matrix. Subclasses opt in per mode, which a
+    contract test checks against the fallback.
 
     Subclasses must override at least one of failure or survival to avoid
     mutual recursion, and implement density or override hazard if needed.
@@ -241,6 +275,23 @@ class BaseSurvivalModule(torch.nn.Module):
     ``forward`` clamps F and S to [0, 1], other quantities except risk to
     nonnegative values, and leaves NaNs unchanged. Range checks do not check
     finiteness or monotonicity; the estimator's TorchModel checks finiteness.
+
+    Competing risks. ``forward`` appends a trailing cause axis of length
+    ``n_causes`` to ``failure``, ``density``, and ``hazard``, and to the
+    density and hazard of ``survival_and_density``: ``(n_samples, n_times,
+    n_causes)`` for a time vector, ``(n_samples, n_causes)`` for a scalar
+    time and ``(n_samples, m, n_causes)`` for per-sample times. With K
+    causes these are the cumulative incidence functions :math:`F_k`, the
+    subdensities :math:`f_k=dF_k/dt`, and the cause-specific hazards
+    :math:`h_k=f_k/S`. ``survival`` is the all-cause survival
+    :math:`S=1-\sum_kF_k` and has no cause axis, nor have summary modes.
+    Single-risk modules have ``n_causes = 1``: their methods return the
+    all-cause quantities without a cause axis and ``forward`` adds a unit
+    one, so losses handle every module through the same layout. Methods of
+    modules with ``n_causes > 1`` return the cause axis themselves and must
+    override both failure and survival; see
+    :class:`CompetingRisksSurvivalModule`. Composite modules evaluate their
+    components with ``_evaluate``, i.e. ``forward`` without the unit axis.
 
     See Also
     --------
@@ -253,11 +304,17 @@ class BaseSurvivalModule(torch.nn.Module):
         "survival",
         "density",
         "hazard",
+        "survival_and_density",
         "expected_time",
         "median_time",
         "risk",
         "params",
     }
+    # number of competing causes; single-risk modules are one-cause models
+    n_causes = 1
+    # modes whose methods accept per-sample times (n_samples, m) directly;
+    # the others are evaluated through the shared-vector fallback
+    per_sample_modes = frozenset()
 
     def __init__(self, params, epsilon: float = 1e-8, enable_checks: bool = False):
         r"""Initialize parameter groups and registered distribution state.
@@ -320,8 +377,9 @@ class BaseSurvivalModule(torch.nn.Module):
             Mode from the class contract, including params for parameter inspection.
         raw_params : torch.Tensor, shape (n_samples, n_raw_params)
             Unconstrained distribution parameters.
-        times : torch.Tensor, scalar or shape (n_times,), optional
-            Shared evaluation times, required for time-dependent modes.
+        times : torch.Tensor, scalar, shape (n_times,) or (n_samples, m), optional
+            Shared evaluation times, or per-sample times (row i for sample i),
+            required for time-dependent modes.
 
         Returns
         -------
@@ -333,9 +391,10 @@ class BaseSurvivalModule(torch.nn.Module):
         TypeError
             If mode is not a string.
         ValueError
-            If mode, parameter width, or returned shape is invalid.
+            If mode, parameter width, or returned shape is invalid, or
+            per-sample times do not have one row per sample.
         AssertionError
-            If required times are absent, times have more than one dimension,
+            If required times are absent, times have more than two dimensions,
             or summary modes receive times.
         NotImplementedError
             If the requested method is unavailable.
@@ -346,6 +405,22 @@ class BaseSurvivalModule(torch.nn.Module):
         -----
         The params mode returns before value and output-shape checks. Concrete
         methods receive transformed parameters and a one-dimensional time vector.
+        Single-risk modules get a unit cause axis appended to the outputs listed
+        in ``CAUSE_MODES`` (see the :class:`BaseSurvivalModule` contract).
+        """
+        ret = self._evaluate(mode, raw_params, times)
+        if self.n_causes > 1 or mode not in TIME_MODES:
+            return ret
+        if mode == "survival_and_density":
+            return tuple(r.unsqueeze(-1) if name in CAUSE_MODES else r
+                         for name, r in zip(JOINT_OUTPUTS, ret))
+        return ret.unsqueeze(-1) if mode in CAUSE_MODES else ret
+
+    def _evaluate(self, mode: str, raw_params, times=None):
+        r"""Evaluate one quantity like ``forward``, without the unit cause axis.
+
+        Used by composite modules on their single-risk components, whose
+        outputs then keep the method shapes ``(n_samples, n_times)``.
         """
         # check mode
         if not isinstance(mode, str):
@@ -374,25 +449,76 @@ class BaseSurvivalModule(torch.nn.Module):
         else:
             assert times is not None
             assert (
-                len(times.shape) <= 1
-            ), f"times must be a scalar or a vector, has shape {times.shape} instead"
+                len(times.shape) <= 2
+            ), f"times must be a scalar, a vector or a (n_samples, m) matrix, has shape {times.shape} instead"
 
-            # if times is scalar, transform to vector
-            if times.shape == ():
-                times_ = times.reshape(1)
+            if times.ndim == 2:
+                # per-sample times: row i holds the times of sample i only
+                if raw_params.ndim != 2 or times.shape[0] != raw_params.shape[0]:
+                    raise ValueError(
+                        f"per-sample times need one row per sample: got times {tuple(times.shape)} "
+                        f"for raw params {tuple(raw_params.shape)}"
+                    )
+                ret = self.evaluate_at_per_sample_times(mode, params, times)
+                expected_shape = times.shape
             else:
-                times_ = times
-            assert len(times_.shape) == 1
+                # if times is scalar, transform to vector
+                if times.shape == ():
+                    times_ = times.reshape(1)
+                else:
+                    times_ = times
+                assert len(times_.shape) == 1
 
-            ret = getattr(self, mode)(params, times_)
+                ret = getattr(self, mode)(params, times_)
 
-            # if times is scalar remove its dimension
-            if times.shape == ():  # scalar time
-                assert ret.shape[1] == 1
-                ret = ret[:, 0]
+                # if times is scalar remove its dimension
+                if times.shape == ():  # scalar time
+                    ret = _map_outputs(lambda r: r[:, 0], ret)
 
-            expected_shape = raw_params.shape[:-1] + times.shape
+                expected_shape = raw_params.shape[:-1] + times.shape
 
+        def shape_of(name):
+            # multi-cause methods return a last axis indexing the causes; keeping
+            # it last makes the scalar-time squeeze above valid for them too
+            if self.n_causes > 1 and name in CAUSE_MODES:
+                return tuple(expected_shape) + (self.n_causes,)
+            return expected_shape
+
+        if mode == "survival_and_density":
+            # a triple: each element is checked and clamped like its own mode
+            return tuple(
+                self._check_and_clamp(name, r, shape_of(name), times)
+                for name, r in zip(JOINT_OUTPUTS, ret)
+            )
+        return self._check_and_clamp(mode, ret, shape_of(mode), times)
+
+    def _check_and_clamp(self, mode, ret, expected_shape, times):
+        r"""Check the shape and range of one prediction and clamp it to its domain.
+
+        Parameters
+        ----------
+        mode : str
+            Mode whose domain applies (an element name for joint modes).
+        ret : torch.Tensor
+            Raw prediction.
+        expected_shape : torch.Size or tuple
+            Shape required by the contract.
+        times : torch.Tensor or None
+            Evaluation times, for diagnostics.
+
+        Returns
+        -------
+        torch.Tensor
+            ``ret`` clamped to [0, 1] for probabilities and to nonnegative
+            values otherwise, except risk.
+
+        Raises
+        ------
+        ValueError
+            If the shape differs from expected_shape.
+        RuntimeError
+            If range checks are enabled and a severe range violation occurs.
+        """
         if ret.shape != expected_shape:
             raise ValueError(
                 f'Expected {expected_shape} for {mode} with {"no" if times is None else times.shape} times in {self.name}, got: {ret.shape}'
@@ -420,7 +546,7 @@ class BaseSurvivalModule(torch.nn.Module):
                     warn(msg)
                 else:
                     raise RuntimeError(msg)
-        
+
         # clamping results to correct mistakes due to numerical instability
         if mode in {"failure", "survival"}:
             ret = ret.clamp(min=0.0, max=1.0)
@@ -428,6 +554,44 @@ class BaseSurvivalModule(torch.nn.Module):
             ret = ret.clamp(min=0.0)
 
         return ret
+
+    def evaluate_at_per_sample_times(self, mode, params, times):
+        r"""Evaluate a mode with per-sample times: each sample only at its own times.
+
+        Parameters
+        ----------
+        mode : str
+            Time-dependent mode.
+        params : dict of str to torch.Tensor
+            Transformed groups of shape (n_samples, group_width).
+        times : torch.Tensor, shape (n_samples, m)
+            Row i holds the times of sample i.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, m) or (n_samples, m, n_causes)
+            Prediction of sample i at ``times[i]``, before output clamping;
+            a triple of such tensors for ``survival_and_density``.
+
+        Notes
+        -----
+        Modes in ``per_sample_modes`` receive the matrix directly: O(n m).
+        Otherwise the shared vector of all n m times is evaluated, giving an
+        (n, n m) matrix, and each sample's own block is read off its
+        diagonal: O(n^2 m), the cost of the shared-time layout.
+        """
+        method = getattr(self, mode)
+        if mode in self.per_sample_modes:
+            return method(params, times)
+        n, m = times.shape
+
+        def own_block(full):
+            full = full.reshape(n, n, m, *full.shape[2:])   # (n, n, m[, K])
+            # diagonal over the two sample axes puts it last: (m[, K], n) -> (n, m[, K])
+            return torch.diagonal(full, dim1=0, dim2=1).movedim(-1, 0)
+
+        # shared vector of all n*m times: (n, n*m[, K]), or a triple of them
+        return _map_outputs(own_block, method(params, times.reshape(-1)))
 
     # basic implementations from the definition (one of failure or survival must be reimplemented to avoid circularity)
     def failure(self, params, times):
@@ -448,11 +612,45 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        Default implementation is 1 - survival; override at least one of the pair.
+        Default implementation is 1 - survival, valid for a single cause;
+        override at least one of the pair (both when ``n_causes > 1``).
         """
         return 1.0 - self.survival(params, times)
 
     #  raise NotImplementedError(f'failure() not implemented in {type(self)}')
+
+    def survival_and_density(self, params, times):
+        r"""Return survival S(t), density f(t) and hazard h(t) in one call.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            Survival, density and hazard, each shaped like the corresponding mode.
+
+        Notes
+        -----
+        The default calls survival and density separately, and computes the
+        hazard from them unless the class overrides hazard. Override it when
+        the three share intermediate results, e.g. a density obtained from
+        the survival by finite differences or from the same component
+        evaluations. Per-sample times reach the override only if the class
+        lists ``survival_and_density`` in ``per_sample_modes``.
+        """
+        survival, density = self.survival(params, times), self.density(params, times)
+        if type(self).hazard is BaseSurvivalModule.hazard:
+            # default hazard: reuse survival and density instead of recomputing them
+            hazard = density / torch.clamp(survival, self.epsilon, 1.0)
+        else:
+            hazard = self.hazard(params, times)
+        return survival, density, hazard
 
     def survival(self, params, times):
         r"""Return survival probabilities S(t).
@@ -472,7 +670,8 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        Default implementation is 1 - failure; override at least one of the pair.
+        Default implementation is 1 - failure, valid for a single cause;
+        override at least one of the pair (both when ``n_causes > 1``).
         """
         return 1.0 - self.failure(params, times)
 
@@ -496,9 +695,9 @@ class BaseSurvivalModule(torch.nn.Module):
         -----
         Default implementation is density / clamp(survival, epsilon, 1).
         """
-        survival = self.survival(params, times)
-        density = self.density(params, times)
-        return density / torch.clamp(survival, self.epsilon, 1.0)
+        return self.density(params, times) / torch.clamp(self.survival(params, times), self.epsilon, 1.0)
+
+
 
     def density(self, params, times):
         r"""Return the event-time probability density f(t).
@@ -648,6 +847,8 @@ class ExponentialSurvivalModule(BaseSurvivalModule):
     """
 
     name = "Exponential"
+    # closed-form formulas, elementwise in (parameter, time)
+    per_sample_modes = TIME_MODES
 
     def __init__(self, pp_func=PositiveParameter, *args, **kwargs):
         r"""Initialize parameter groups and registered distribution state.
@@ -729,7 +930,9 @@ class ExponentialSurvivalModule(BaseSurvivalModule):
         BaseSurvivalModule : Shared tensor and device contract.
         """
         l = params["scale"]
-        return l.expand(l.shape[:-1] + (times.shape[0],)) if len(times.shape) > 0 else l
+        # constant hazard: broadcast the rate (n, 1) to the time layout,
+        # (n, n_times) for shared times or (n, m) for per-sample times
+        return l.expand(torch.broadcast_shapes(l.shape, times.shape)) if len(times.shape) > 0 else l
 
     def expected_time(self, params):
         r"""Return the expected event time.
@@ -855,6 +1058,8 @@ class WeibullSurvivalModule(BaseSurvivalModule):
     """
 
     name = "Weibull"
+    # closed-form formulas, elementwise in (parameter, time)
+    per_sample_modes = TIME_MODES
 
     def __init__(self, pp_func=PositiveParameter, *args, **kwargs):
         r"""Initialize parameter groups and registered distribution state.
@@ -1052,6 +1257,8 @@ class LogNormalSurvivalModule(BaseSurvivalModule):
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "LogNormal"
+    # closed-form formulas, elementwise in (parameter, time)
+    per_sample_modes = TIME_MODES
 
     def __init__(self, pp_func=PositiveParameter, *args, **kwargs):
         r"""Initialize parameter groups and registered distribution state.
@@ -1244,12 +1451,14 @@ class LevySurvivalModule(BaseSurvivalModule):
 
     The mean is infinite, so expected_time raises NotImplementedError rather
     than returning infinity. Density at t=0 is numerically undefined in
-    this implementation. Hazard uses the base floor; risk is unimplemented.
+    the formula, so it returns the limit 0. Hazard uses the base floor; risk is unimplemented.
 
     Uses the shapes, modes, and device contract in :class:`BaseSurvivalModule`.
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "Levy"
+    # closed-form formulas, elementwise in (parameter, time)
+    per_sample_modes = TIME_MODES
 
     def __init__(self, pp_func=PositiveParameter, *args, **kwargs):
         r"""Initialize parameter groups and registered distribution state.
@@ -1292,7 +1501,10 @@ class LevySurvivalModule(BaseSurvivalModule):
         BaseSurvivalModule : Shared tensor and device contract.
         """
         D, x0 = params["D"], params["x0"]
-        return torch.erf(x0 / torch.sqrt(4 * D * times))
+        positive = times > 0
+        safe_times = torch.where(positive, times, torch.ones_like(times))
+        s = torch.erf(x0 / torch.sqrt(4 * D * safe_times))
+        return torch.where(positive, s, torch.ones_like(s))
 
     def failure(self, params, times):
         # CDF
@@ -1317,7 +1529,10 @@ class LevySurvivalModule(BaseSurvivalModule):
         BaseSurvivalModule : Shared tensor and device contract.
         """
         D, x0 = params["D"], params["x0"]
-        return torch.erfc(x0 / torch.sqrt(4 * D * times))
+        positive = times > 0
+        safe_times = torch.where(positive, times, torch.ones_like(times))
+        f = torch.erfc(x0 / torch.sqrt(4 * D * safe_times))
+        return torch.where(positive, f, torch.zeros_like(f))
 
     def density(self, params, times):
         # PDF (It is a Levy distribution with mu=0 and c = x0^2 * 1/(2D))
@@ -1342,9 +1557,13 @@ class LevySurvivalModule(BaseSurvivalModule):
         BaseSurvivalModule : Shared tensor and device contract.
         """
         D, x0 = params["D"], params["x0"]
-        numerator = D * x0 * torch.exp(-x0**2 / (4 * D * times))
-        denominator = 2 * self.sqrt_pi * (D * times)**(3/2)
-        return numerator / denominator
+        # The formula is 0/0 at t=0; its analytic limit is 0. Evaluate on safe
+        # times so neither the value nor its gradient becomes NaN.
+        positive = times > 0
+        safe_times = torch.where(positive, times, torch.ones_like(times))
+        numerator = D * x0 * torch.exp(-x0**2 / (4 * D * safe_times))
+        denominator = 2 * self.sqrt_pi * (D * safe_times)**(3/2)
+        return torch.where(positive, numerator / denominator, torch.zeros_like(numerator))
 
     def expected_time(self, params):
         # The mean is infinite
@@ -1423,14 +1642,16 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
 
     Clamping changes the ideal inverse-Gaussian tail, and the product in S
     can lose precision. Parameter inspection reports the positive ``mu``
-    before drift clipping and sign conversion. Density is numerically
-    undefined at t=0. Median and risk are unimplemented; hazard uses the
+    before drift clipping and sign conversion. Density at t=0
+    returns its limit 0. Median and risk are unimplemented; hazard uses the
     base numerical floor.
 
     Uses the shapes, modes, and device contract in :class:`BaseSurvivalModule`.
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "InverseGaussian"
+    # closed-form formulas, elementwise in (parameter, time)
+    per_sample_modes = TIME_MODES
     """
     In this implementation drift mu must be negative and x0>0.
     """
@@ -1499,6 +1720,9 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
         #print(f"mu range: [{mu.min().item():.4f}, {mu.max().item():.4f}]")
         #print(f"times range: [{times.min().item():.4f}, {times.max().item():.4f}]")
         
+        # S(0) = 1; evaluate on safe times so t=0 gives no NaN gradients.
+        positive = times > 0
+        times = torch.where(positive, times, torch.ones_like(times))
         # Compute the arguments for the normal CDF
         arg1 = (mu * times + x0) / torch.sqrt(times)
         arg2 = (mu * times - x0) / torch.sqrt(times)
@@ -1512,7 +1736,8 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
         term2 = torch.exp(torch.clamp(-2 * x0 * mu, max=50)) * torch.special.ndtr(arg2)
         
         result = torch.clamp(term1 - term2, min=0, max=1)
-        
+        result = torch.where(positive, result, torch.ones_like(result))
+
         # Final diagnostic print
         #print(f"survival result range: [{result.min().item():.4f}, {result.max().item():.4f}]")
         
@@ -1574,6 +1799,9 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
         BaseSurvivalModule : Shared tensor and device contract.
         """
         x0, mu = self._get_params(params)
+        # The formula is 0/0 at t=0; its analytic limit is 0 (x0 > 0).
+        positive = times > 0
+        times = torch.where(positive, times, torch.ones_like(times))
         denominator = self.sqrt2pi * torch.sqrt(times**3)
         exponent = -((x0 + mu * times)**2) / (2 * times)
         #print(f"Density: denominator range: [{denominator.min().item():.4e}, {denominator.max().item():.4e}]")
@@ -1581,8 +1809,8 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
 
         result = (x0 / denominator) * torch.exp(exponent)
         #print(f"Density: result range: [{result.min().item():.4e}, {result.max().item():.4e}]")
-        
-        return result
+
+        return torch.where(positive, result, torch.zeros_like(result))
 
 
     def expected_time(self, params):
@@ -1926,6 +2154,8 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "proportional_hazard"
+    # own formulas are elementwise; the shared baseline sees flattened times
+    per_sample_modes = TIME_MODES
 
     def __init__(
         self,
@@ -1941,6 +2171,8 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
         ProportionalHazardSurvivalModule : Constructor parameters, inherited options, and formulas.
         """
         super().__init__([PositiveParameter("relative_risk")], *args, **kwargs)
+        if baseline.n_causes != 1:
+            raise ValueError("the baseline must be a single-risk module")
         self.baseline = baseline
 
         # if not given, create a vector of trainable parameters for the baseline
@@ -1954,6 +2186,25 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
                 f"bad baseline_params shape, should be a vector of length {param_num}, got {baseline_params.shape}"
             )
         self.baseline_params = baseline_params
+
+    def _baseline(self, mode, times):
+        r"""Evaluate the shared baseline at any layout of times.
+
+        Parameters
+        ----------
+        mode : str
+            Baseline time mode.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample times.
+
+        Returns
+        -------
+        torch.Tensor, shape of ``times``
+            Baseline values. The baseline has one parameter vector shared by
+            all samples, so it is evaluated on the flattened times and the
+            result takes back their shape.
+        """
+        return self.baseline._evaluate(mode, self.baseline_params, times.reshape(-1)).reshape(times.shape)
 
     def survival(self, params, times):
         r"""Return survival probabilities S(t).
@@ -1976,7 +2227,7 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
         ProportionalHazardSurvivalModule : Parameterization and implemented formulas.
         BaseSurvivalModule : Shared tensor and device contract.
         """
-        baseline_survival = self.baseline("survival", self.baseline_params, times)
+        baseline_survival = self._baseline("survival", times)
 
         if self.training:
             # avoid null gradient with zero bases in the power operation
@@ -2004,7 +2255,7 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
         ProportionalHazardSurvivalModule : Parameterization and implemented formulas.
         BaseSurvivalModule : Shared tensor and device contract.
         """
-        baseline_hazard = self.baseline("hazard", self.baseline_params, times)
+        baseline_hazard = self._baseline("hazard", times)
         return params["relative_risk"] * baseline_hazard
 
     def density(self, params, times):
@@ -2100,6 +2351,8 @@ class AcceleratedFailureTimeSurvivalModule(BaseSurvivalModule):
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "accelerated_failure_time"
+    # own formulas are elementwise; the shared baseline sees flattened times
+    per_sample_modes = TIME_MODES
 
     def __init__(
         self,
@@ -2115,6 +2368,8 @@ class AcceleratedFailureTimeSurvivalModule(BaseSurvivalModule):
         AcceleratedFailureTimeSurvivalModule : Constructor parameters, inherited options, and formulas.
         """
         super().__init__([PositiveParameter("relative_risk")], *args, **kwargs)
+        if baseline.n_causes != 1:
+            raise ValueError("the baseline must be a single-risk module")
         self.baseline = baseline
 
         # if not given, create a vector of trainable parameters for the baseline
@@ -2144,10 +2399,10 @@ class AcceleratedFailureTimeSurvivalModule(BaseSurvivalModule):
             Baseline prediction reshaped to times.shape when times is supplied.
         """
         if times is None:
-            return self.baseline(mode, self.baseline_params)
+            return self.baseline._evaluate(mode, self.baseline_params)
         else:
             # flatten individual multiplied times, compute baseline, unflatten results
-            return self.baseline(mode, self.baseline_params, times.view(-1)).reshape_as(times)
+            return self.baseline._evaluate(mode, self.baseline_params, times.view(-1)).reshape_as(times)
 
     def failure(self, params, times):
         r"""Return cumulative failure probabilities F(t).
@@ -2354,6 +2609,8 @@ class MixtureSurvivalModule(BaseSurvivalModule):
     Inherited epsilon and enable_checks options are forwarded to that class.
     """
     name = "mixture"
+    # weighted sum of components, each routing per-sample times itself
+    per_sample_modes = TIME_MODES
 
     def __init__(self, baselines, *args, **kwargs):
         # assign names to baselines
@@ -2363,6 +2620,8 @@ class MixtureSurvivalModule(BaseSurvivalModule):
         --------
         MixtureSurvivalModule : Constructor parameters, inherited options, and formulas.
         """
+        if any(baseline.n_causes != 1 for baseline in baselines):
+            raise ValueError("mixture components must be single-risk modules")
         baseline_names = [
             baseline.__class__.__name__ + f"_#{i}"
             for i, baseline in enumerate(baselines)
@@ -2400,7 +2659,7 @@ class MixtureSurvivalModule(BaseSurvivalModule):
         """
         baselines = torch.stack(
             [
-                baseline(mode, params[name], times)
+                baseline._evaluate(mode, params[name], times)
                 for name, baseline in self.baselines.items()
             ],
             dim=0,
@@ -2504,6 +2763,333 @@ class MixtureSurvivalModule(BaseSurvivalModule):
     # def median_time(self, params):
     # FIXME check if this is correct, I do not think that the mixture median is the average of the medians!
     #    return self._average_baselines("median_time", params)
+
+
+class CompetingRisksSurvivalModule(BaseSurvivalModule):
+    r"""Combine independent cause modules into competing risks.
+
+    Parameters
+    ----------
+    cause_modules : sequence of BaseSurvivalModule
+        At least two single-risk modules in cause order: ``cause_modules[k]``
+        models the event with integer code ``k + 1``.
+    time_grid : torch.Tensor, shape (n_grid,), optional
+        Finite, strictly increasing floating grid starting at zero, used to
+        integrate the cumulative incidence functions. When omitted, each call
+        uses ``n_grid`` equally spaced points on [0, max(times)].
+    n_grid : int, default=100
+        Size of the per-call grid used when time_grid is omitted.
+    *args : tuple
+        Positional BaseSurvivalModule options after params: epsilon, enable_checks.
+    **kwargs : dict
+        Keyword BaseSurvivalModule options: epsilon, enable_checks.
+
+    Attributes
+    ----------
+    cause_modules : torch.nn.ModuleDict
+        Cause modules keyed by class name followed by the cause index.
+    time_grid : torch.Tensor or None
+        Registered buffer holding the integration grid, if given.
+    n_grid : int
+        Size of the per-call integration grid.
+    n_causes : int
+        Number of competing causes, ``len(cause_modules)``.
+
+    Raises
+    ------
+    ValueError
+        If fewer than two cause modules are supplied, a cause module is not
+        single-risk, or the grid is invalid.
+
+    Notes
+    -----
+    For cause k let :math:`S_k`, :math:`f_k`, :math:`h_k=f_k/S_k`, and
+    :math:`H_k=-\log S_k` be the survival, density, hazard, and cumulative
+    hazard of the k-th cause module: the distribution the event time of
+    cause k would have if no other cause existed. The cumulative incidence
+    functions solve
+
+    .. math::
+
+        \frac{dF_k(t)}{dt}=h_k(t)\Bigl(1-\sum_j F_j(t)\Bigr),\qquad F_k(0)=0.
+
+    Summing over k gives the all-cause survival in closed form,
+
+    .. math::
+
+        S(t)=1-\sum_k F_k(t)=\exp\Bigl(-\sum_k H_k(t)\Bigr)=\prod_k S_k(t),
+
+    which is the independent latent failure time model of the literature.
+    Hence the following modes are exact and need no integration: ``survival``
+    :math:`=\prod_k S_k`, ``hazard`` :math:`=h_k` (the cause-specific
+    hazards), and ``density`` :math:`=h_kS=f_k\prod_{j\neq k}S_j` (the
+    subdensities). Training with
+    :class:`survcraft.loss_modules.FullLikelihoodLoss` therefore never
+    integrates.
+
+    Only ``failure``, the cumulative incidence functions :math:`F_k`,
+    requires a quadrature. It is evaluated on the sorted union of zero, the
+    integration grid and the requested times, :math:`0=u_0<\dots<u_L`,
+    assuming the hazards of the cause modules are constant within each
+    interval. With :math:`\Delta H_{k,m}=H_k(u_{m+1})-H_k(u_m)` and
+    :math:`\Delta H_m=\sum_k\Delta H_{k,m}`, each step integrates the ODE
+    exactly under that assumption:
+
+    .. math::
+
+        F_k(u_{m+1})-F_k(u_m)=\Delta H_{k,m}\,S(u_m)\,
+            \frac{1-e^{-\Delta H_m}}{\Delta H_m}.
+
+    The increments of all causes sum to :math:`S(u_m)-S(u_{m+1})`, so
+    :math:`\sum_kF_k=1-S` holds up to rounding at every node and each
+    :math:`F_k` is non-decreasing. The step is exact when the hazards of
+    the cause modules are proportional within each interval (for instance
+    piecewise-constant hazards with breaks on the grid, or a single cause);
+    otherwise the error shrinks with the grid spacing. Only survival values
+    are used, so densities that are singular at zero do not affect the
+    integral. Cause modules are assumed to satisfy :math:`S_k(0)=1`.
+
+    The distributions of the cause modules are identifiable from
+    competing-risks data only through the independence assumption built
+    into this model.
+
+    Raw parameters are the raw parameters of each cause module concatenated in
+    cause order, with keys ``ClassName_#k``; the groups stay raw until each
+    cause module preprocesses them. Cause modules are evaluated through their
+    own ``_evaluate``, so their outputs are clamped to valid ranges. Expected
+    time, median time, and risk are unimplemented.
+
+    Uses the shapes, modes, and device contract in :class:`BaseSurvivalModule`.
+    Inherited epsilon and enable_checks options are forwarded to that class.
+    """
+    name = "competing_risks"
+    # products of the cause modules route per-sample times to them; failure
+    # integrates on a grid and uses the shared-vector fallback
+    per_sample_modes = TIME_MODES - {"failure"}
+
+    def __init__(self, cause_modules, time_grid=None, n_grid=100, *args, **kwargs):
+        r"""Initialize cause modules, parameter groups, and the integration grid.
+
+        See Also
+        --------
+        CompetingRisksSurvivalModule : Constructor parameters and formulas.
+        """
+        if len(cause_modules) < 2:
+            raise ValueError("cause_modules must contain at least two survival modules")
+        if any(cause_module.n_causes != 1 for cause_module in cause_modules):
+            raise ValueError("cause_modules must be single-risk modules")
+        if time_grid is not None and (
+            time_grid.ndim != 1 or time_grid.numel() < 2 or time_grid[0] != 0
+            or not torch.isfinite(time_grid).all()
+            or not (time_grid[1:] > time_grid[:-1]).all()
+        ):
+            raise ValueError("time_grid must be a finite, strictly increasing vector starting at zero with at least two points")
+
+        module_names = [
+            cause_module.__class__.__name__ + f"_#{k}" for k, cause_module in enumerate(cause_modules)
+        ]
+        # each cause module consumes its own block of raw parameters, kept raw here
+        super().__init__(
+            [
+                FreeParameter(name, n=cause_module.get_param_number())
+                for name, cause_module in zip(module_names, cause_modules)
+            ],
+            *args,
+            **kwargs,
+        )
+        self.cause_modules = torch.nn.ModuleDict(zip(module_names, cause_modules))
+        self.n_causes = len(cause_modules)
+        self.n_grid = n_grid
+        self.register_buffer("time_grid", time_grid)  # None registers no buffer
+
+    def _stack_module_conditionals(self, mode, params, times):
+        r"""Evaluate one mode for every cause module, stacking causes on the last axis.
+
+        Parameters
+        ----------
+        mode : str
+            Single-risk mode understood by every cause module.
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times, n_causes)
+            Predictions of the cause modules in cause order; a triple of such
+            tensors for ``survival_and_density``.
+        """
+        preds = [cause_module._evaluate(mode, params[name], times) for name, cause_module in self.cause_modules.items()]
+        if mode == "survival_and_density":
+            return tuple(torch.stack(r, dim=-1) for r in zip(*preds))
+        return torch.stack(preds, dim=-1)
+
+    @staticmethod
+    def _prod_others(x):
+        r"""Multiply over the last axis, leaving out each position in turn.
+
+        Used to compute the subdensities :math:`f_k\prod_{j\neq k}S_j=h_kS`
+        from the survivals and densities of the cause modules.
+
+        Parameters
+        ----------
+        x : torch.Tensor, shape (..., n_causes)
+            Factors to multiply, the survivals :math:`S_k` of the cause modules.
+
+        Returns
+        -------
+        torch.Tensor, shape (..., n_causes)
+            ``out[..., k]`` equals the product of ``x[..., j]`` for j != k.
+
+        Notes
+        -----
+        Uses exclusive prefix and suffix cumulative products instead of
+        dividing the full product by ``x[..., k]``, so it stays exact and
+        differentiable when some factors are zero.
+        """
+        ones = torch.ones_like(x[..., :1])
+        # prefix[k] = prod_{j<k} x_j
+        prefix = torch.cumprod(torch.cat([ones, x[..., :-1]], dim=-1), dim=-1)
+        # suffix[k] = prod_{j>k} x_j, built as a prefix product of the reversed factors
+        suffix = torch.cumprod(torch.cat([ones, x.flip(-1)[..., :-1]], dim=-1), dim=-1).flip(-1)
+        return prefix * suffix
+
+    def survival_and_density(self, params, times):
+        r"""Return all-cause survival, subdensities and cause-specific hazards in one call.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times on the module
+            device.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            ``prod_k S_k`` of shape (n_samples, n_times), and
+            ``f_k prod_{j != k} S_j`` and ``h_k``, each of shape
+            (n_samples, n_times, n_causes), from one joint call per cause module.
+        """
+        survivals, densities, hazards = self._stack_module_conditionals("survival_and_density", params, times)
+        return survivals.prod(dim=-1), densities * self._prod_others(survivals), hazards
+
+    def survival(self, params, times):
+        r"""Return the all-cause survival prod_k S_k(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Probability that no event of any cause occurred by each time.
+        """
+        return self._stack_module_conditionals("survival", params, times).prod(dim=-1)
+
+    def density(self, params, times):
+        r"""Return the subdensities f_k(t) prod_{j != k} S_j(t) = h_k(t) S(t).
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times, n_causes)
+            Density of observing cause k first at each time.
+        """
+        # the product form avoids dividing by a possibly vanishing S_k
+        survivals = self._stack_module_conditionals("survival", params, times)
+        densities = self._stack_module_conditionals("density", params, times)
+        return densities * self._prod_others(survivals)
+
+    def hazard(self, params, times):
+        r"""Return the cause-specific hazards, equal to the hazards h_k(t) of the cause modules.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times, n_causes)
+            Hazard of each cause module.
+        """
+        return self._stack_module_conditionals("hazard", params, times)
+
+    def failure(self, params, times):
+        r"""Return the cumulative incidence functions F_k(t) by product integration.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Raw parameter group of each cause module.
+        times : torch.Tensor, shape (n_times,)
+            Shared nonnegative evaluation times on the module device; they need
+            not be sorted or unique.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times, n_causes)
+            Probability that cause k occurs first by each time.
+
+        See Also
+        --------
+        CompetingRisksSurvivalModule : Integration scheme and its accuracy.
+        """
+        # Integration nodes: sorted union of zero, the grid and the requested times.
+        # The inverse indices of the requested times locate them among the nodes,
+        # so they are returned exactly at a node instead of being interpolated.
+        if self.time_grid is not None:
+            grid = self.time_grid.to(times.dtype)
+        else:
+            t_max = times.max() if times.numel() > 0 else times.new_zeros(())
+            grid = torch.linspace(0.0, 1.0, self.n_grid, dtype=times.dtype, device=times.device) * t_max
+        grid = torch.cat([grid.new_zeros(1), grid])
+        nodes, inverse = torch.unique(torch.cat([grid, times]), sorted=True, return_inverse=True)
+        times_idx = inverse[len(grid):]
+
+        # Cumulative hazards H_k = -log S_k at the nodes, (n, L, K).
+        # The floor keeps the log finite if a survival underflows to zero.
+        survivals = self._stack_module_conditionals("survival", params, nodes)
+        cum_hazard = -torch.log(survivals.clamp_min(torch.finfo(survivals.dtype).tiny))
+
+        # Hazard mass of each cause on each interval [u_m, u_{m+1}], (n, L-1, K),
+        # floored at zero against rounding, and its total over causes.
+        d_cum_hazard = (cum_hazard[..., 1:, :] - cum_hazard[..., :-1, :]).clamp_min(0.0)
+        d_total = d_cum_hazard.sum(dim=-1, keepdim=True)
+
+        # All-cause survival at the start of each interval, S(u_m) = exp(-sum_k H_k(u_m)).
+        survival_start = torch.exp(-cum_hazard[..., :-1, :].sum(dim=-1, keepdim=True))
+
+        # (1 - exp(-x)) / x, replaced by its Taylor expansion near x = 0 where
+        # the ratio is 0/0; the safe denominator keeps both branches' gradients finite.
+        small = d_total < 1e-6
+        d_total_safe = torch.where(small, torch.ones_like(d_total), d_total)
+        ratio = torch.where(small, 1.0 - 0.5 * d_total, -torch.expm1(-d_total_safe) / d_total_safe)
+
+        # Exact ODE step under constant hazards on the interval: cause k takes the
+        # share d_cum_hazard_k / d_total of the all-cause mass S(u_m) (1 - exp(-d_total)).
+        d_cif = d_cum_hazard * survival_start * ratio
+
+        # F_k(u_0 = 0) = 0, then accumulate the increments along the time axis
+        # (built explicitly: with a single node there is no increment to copy).
+        start = d_cif.new_zeros(d_cif.shape[:-2] + (1, d_cif.shape[-1]))
+        cif = torch.cat([start, torch.cumsum(d_cif, dim=-2)], dim=-2)
+        return cif[..., times_idx, :]
 
 
 import random  # FIXME use maybe torch and a generator for random
@@ -2763,5 +3349,6 @@ _COMPOSITE_SURVIVAL_MODULES = {
         ProportionalHazardSurvivalModule,
         AcceleratedFailureTimeSurvivalModule,
         MixtureSurvivalModule,
+        CompetingRisksSurvivalModule,
     ]
 }
