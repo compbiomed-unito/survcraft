@@ -717,7 +717,8 @@ class ClassificationLoss(BaseSurvivalLoss):
     label 1; after its censoring the pair is omitted. For the squared error
     this gives :math:`(1-S_i(u_j))^2` and :math:`(1-F_{ik}(u_j))^2`. With a
     single cause it is the usual all-cause classification of :math:`F`. No
-    IPCW correction is applied.
+    IPCW correction is applied. :class:`BCEBatchTimesLoss` evaluates its
+    objective in log space instead, with a second model evaluation.
 
     For :class:`survcraft.survival_modules.CompetingRisksSurvivalModule`
     ``failure`` requires a numerical integration.
@@ -997,19 +998,71 @@ class BCEBatchTimesLoss(ClassificationBatchTimesLoss):
         L=-\frac{\sum_{ij}M_{ij}[y_{ij}\log p_{ij}
            +(1-y_{ij})\log(1-p_{ij})]}{\sum_{ij}M_{ij}}.
 
-    The logarithms act on :math:`S` while at risk and on :math:`F_k` after
-    an event of cause k. PyTorch binary_cross_entropy clamps log terms to at least -100.
+    The logarithms act on :math:`S` while at risk (label 0, since
+    :math:`1-p_{ij}=S_i(u_j)`) and on :math:`F_k` after an event of cause k
+    (label 1). They are evaluated in log space rather than from
+    probabilities: :math:`\log S` comes from the model's ``log_survival``
+    mode and :math:`\log F_k` from its ``failure`` mode, so the model is
+    evaluated twice per call. Computing :math:`\log(1-p)` from a float32
+    probability loses all information once :math:`S` falls below about
+    6e-8, and rounding can push the all-cause failure :math:`\sum_kF_k`
+    of a competing-risks model above one, where PyTorch's
+    binary_cross_entropy raises. In log space neither happens, and the
+    gradient of a saturated at-risk pair stays that of the cumulative
+    hazard. The log terms are not capped, unlike PyTorch's clamp at -100,
+    except that :math:`F_k` is floored at the smallest positive normal
+    number of its dtype, where its gradient vanishes.
     """
     @staticmethod
     def get_classification_loss():
-        r"""Return the mean classification criterion.
+        r"""Return the probability-space criterion of the generic path.
 
         Returns
         -------
         callable
-            PyTorch binary cross entropy, supporting reduction="none".
+            PyTorch binary cross entropy, supporting reduction="none". Used
+            by :meth:`ClassificationLoss.forward`, e.g. by subclasses of
+            :class:`ClassificationFixedTimesLoss` that reuse it; this class
+            evaluates the same objective in log space instead.
         """
         return torch.nn.functional.binary_cross_entropy
+
+    def forward(self, model, x, events, times, *, check_divergence="raise"):
+        r"""Compute the log-space binary cross entropy.
+
+        Parameters
+        ----------
+        model : torch.nn.Module
+            Callable ``model(mode, x, times=None, *, check_divergence="raise")``
+            following the prediction contract of survcraft.adapters.TorchModel,
+            supporting the ``failure`` and ``log_survival`` modes.
+        x, events, times, check_divergence
+            See :meth:`ClassificationLoss.forward`.
+
+        Returns
+        -------
+        torch.Tensor, shape ()
+            Mean over informative pairs; see :class:`BCEBatchTimesLoss`.
+        """
+        events = check_survival_outcomes(events, times)
+        pred_times = self.get_times(events > 0, times)
+
+        failure = model("failure", x, pred_times, check_divergence=check_divergence)
+        log_survival = model("log_survival", x, pred_times, check_divergence=check_divergence)
+        # Same informative pairs and labels as build_classification_targets.
+        at_risk = times.unsqueeze(-1) > pred_times
+        after_event = ~at_risk & (events > 0).unsqueeze(-1)
+        mask = at_risk | after_event
+        # Take the log only where an event occurred, so values of other pairs
+        # (zero, NaN) never reach a logarithm or its gradient.
+        cause_failure = _select_cause(failure, events).masked_fill(~after_event, 1.0)
+        log_failure = torch.log(cause_failure.clamp_min(torch.finfo(cause_failure.dtype).tiny))
+        pair_losses = -torch.where(at_risk, log_survival, log_failure)
+
+        if self.gpu:
+            # Fixed-size masked reduction, without dynamic indexing.
+            return pair_losses.masked_fill(~mask, 0.0).sum() / mask.sum()
+        return pair_losses[mask].mean()
 
 
 class BrierLoss(BrierBatchTimesLoss):

@@ -21,6 +21,8 @@ class PredictionTable(torch.nn.Module):
         self.logits = torch.nn.Parameter(torch.linspace(-2., 2., 12, dtype=dtype, device=device).reshape(4, 3))
 
     def forward(self, mode, x, times, *, check_divergence):
+        if mode == "log_survival":  # used by BCEBatchTimesLoss: log(1 - sigmoid)
+            return torch.nn.functional.logsigmoid(-self.logits)
         assert mode == "failure"
         return self.logits.sigmoid().unsqueeze(-1)  # unit cause axis
 

@@ -358,6 +358,63 @@ def test_competing_classification_paths_match():
         torch.testing.assert_close(a, b)
 
 
+class ProbabilityBCE(lm.ClassificationBatchTimesLoss):
+    """BCEBatchTimesLoss objective evaluated from probabilities, by torch's BCE."""
+    get_classification_loss = staticmethod(lm.BCEBatchTimesLoss.get_classification_loss)
+
+
+@pytest.mark.parametrize("gpu_mode", [False, True])
+def test_log_space_bce_matches_probability_bce_when_unsaturated(gpu_mode):
+    # float64 and short times keep 1 - p accurate, so torch's BCE is a
+    # faithful reference; saturated pairs are tested separately below.
+    model = torch_model(competing_module()).double()
+    x, times, events = competing_batch()
+    x, times = x.double(), times.double() / 3
+    loss = lm.BCEBatchTimesLoss(max_times=10, gpu_mode=gpu_mode)
+    assert model("survival", x, loss.get_times(events > 0, times)).min() > 1e-6
+    torch.testing.assert_close(loss(model, x, events, times),
+                               ProbabilityBCE(max_times=10)(model, x, events, times))
+
+
+def saturated_case():
+    # Times far beyond the scale of the untrained causes: S underflows the
+    # float32 resolution of 1 - p, as on datasets measured in days.
+    torch.manual_seed(1)
+    module = sm.CompetingRisksSurvivalModule([sm.WeibullSurvivalModule(), sm.WeibullSurvivalModule()])
+    x, times, events = competing_batch()
+    return torch_model(module), x, times * 1000, events.clamp(max=2)
+
+
+def test_probability_bce_rejects_rounded_competing_failure():
+    # Documents why BCEBatchTimesLoss works in log space: the summed CIFs
+    # round above one, which torch's binary_cross_entropy rejects.
+    model, x, times, events = saturated_case()
+    assert (model("failure", x, times).sum(-1) > 1).any()
+    with pytest.raises(RuntimeError, match="between 0 and 1"):
+        ProbabilityBCE()(model, x, events, times)
+
+
+@pytest.mark.parametrize("gpu_mode", [False, True])
+def test_log_space_bce_keeps_saturated_terms_and_gradients(gpu_mode):
+    model, x, times, events = saturated_case()
+    loss = lm.BCEBatchTimesLoss(gpu_mode=gpu_mode)
+    value = loss(model, x, events, times)
+    grads = torch.autograd.grad(value, tuple(model.parameters()))
+    assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
+
+    # Reference: mean of -log S over at-risk pairs and -log F_k after events.
+    grid = loss.get_times(events > 0, times)
+    log_survival = model("log_survival", x, grid)
+    log_cif = torch.log(model("failure", x, grid).clamp_min(torch.finfo(torch.float32).tiny))
+    at_risk = times[:, None] > grid
+    after_event = ~at_risk & (events > 0)[:, None]
+    event_terms = log_cif.gather(-1, (events - 1).clamp_min(0)[:, None, None].expand(-1, len(grid), 1))[..., 0]
+    expected = -torch.cat([log_survival[at_risk], event_terms[after_event]]).mean()
+    torch.testing.assert_close(value, expected)
+    # uncapped: saturated at-risk terms exceed torch's clamp of log terms at -100
+    assert (-log_survival[at_risk]).max() > 100
+
+
 def test_competing_brier_gradients():
     model = torch_model(competing_module())
     x, times, events = competing_batch()
