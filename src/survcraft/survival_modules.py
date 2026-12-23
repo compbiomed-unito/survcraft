@@ -11,7 +11,9 @@ from these identities. Risk is a ranking score, with larger values
 indicating earlier events; it is implemented only by selected modules.
 """
 
+import functools
 import math
+from typing import Callable, NamedTuple
 import torch
 from warnings import warn
 
@@ -279,6 +281,254 @@ def safe_log(x, epsilon=1e-12):
     return torch.log(torch.clamp(x, min=epsilon))
 
 
+def safe_log1m(x, epsilon=1e-12):
+    r"""Take log(1 - x) with log1p, floored like :func:`safe_log`.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Values to transform, e.g. a failure probability.
+    epsilon : float, default=1e-12
+        Lower bound of 1 - x; should be positive.
+
+    Returns
+    -------
+    torch.Tensor
+        ``log1p(-x)``, at least ``log(epsilon)``.
+
+    Notes
+    -----
+    Accurate for small x, where ``log(1 - x)`` loses its relative precision.
+    Values with 1 - x below the floor, x >= 1 included, give
+    ``log(epsilon)`` with zero gradient; the branch x >= 1 is masked before
+    log1p, so it cannot produce NaN gradients. NaN stays NaN.
+    """
+    at_least_one = x >= 1.0
+    out = torch.log1p(-x.masked_fill(at_least_one, 0.0)).masked_fill(at_least_one, -math.inf)
+    return out.clamp(min=math.log(epsilon))
+
+
+# Derivation of the quantities a module does not implement directly.
+#
+# Per-cause quantities carry a trailing cause axis inside the rules, of length
+# one for single-risk modules; survival and log_survival are all-cause and have
+# none. Each rule computes a target from its inputs, and the rules of a target
+# are listed from the most to the least numerically stable.
+
+# all time quantities, in a fixed order
+QUANTITIES = ("failure", "survival", "density", "hazard",
+              "log_failure", "log_survival", "log_density", "log_hazard")
+
+
+class Rule(NamedTuple):
+    r"""One way of computing a quantity from others.
+
+    Attributes
+    ----------
+    inputs : tuple of str
+        Quantities passed to fn, in order.
+    fn : callable
+        Pointwise function of the inputs; receives the module first if
+        takes_module is true.
+    doc : str
+        Formula shown by :meth:`BaseSurvivalModule.explain_derivations`.
+    single_cause : bool, default=False
+        Valid only for single-risk modules, e.g. F = 1 - S.
+    takes_module : bool, default=False
+        Whether fn needs the module, e.g. its epsilon.
+    """
+    inputs: tuple
+    fn: Callable
+    doc: str
+    single_cause: bool = False
+    takes_module: bool = False
+
+
+def _log_survival_from_both(survival, failure):
+    r"""Log S from whichever of S and F is smaller, hence accurate in relative terms."""
+    use_survival = survival < 0.5
+    return torch.where(use_survival,
+                       safe_log(survival.masked_fill(~use_survival, 1.0)),
+                       safe_log1m(failure.sum(-1).masked_fill(use_survival, 0.0)))
+
+
+def _hazard_from_plain(module, density, survival):
+    r"""Hazard as density over survival, with the survival floored at the module epsilon."""
+    return density / torch.clamp(survival, module.epsilon, 1.0).unsqueeze(-1)
+
+
+DERIVATIONS = {
+    "failure": (
+        Rule(("log_failure",), torch.exp, "exp(log_failure)"),
+        Rule(("log_survival",), lambda ls: -torch.expm1(ls).unsqueeze(-1), "-expm1(log_survival)", single_cause=True),
+        Rule(("survival",), lambda s: (1.0 - s).unsqueeze(-1), "1 - survival", single_cause=True),
+    ),
+    "log_failure": (
+        Rule(("log_survival",), lambda ls: log1mexp(ls).unsqueeze(-1), "log1mexp(log_survival)", single_cause=True),
+        Rule(("failure",), safe_log, "safe_log(failure)"),
+        Rule(("survival",), lambda s: safe_log1m(s).unsqueeze(-1), "safe_log1m(survival)", single_cause=True),
+    ),
+    "survival": (
+        Rule(("log_survival",), torch.exp, "exp(log_survival)"),
+        Rule(("log_failure",), lambda lf: -torch.expm1(torch.logsumexp(lf, -1)), "-expm1(logsumexp(log_failure))"),
+        Rule(("failure",), lambda f: 1.0 - f.sum(-1), "1 - sum(failure)"),
+    ),
+    "log_survival": (
+        Rule(("survival", "failure"), _log_survival_from_both,
+             "safe_log(survival) where survival < 1/2, else safe_log1m(sum(failure))"),
+        Rule(("log_failure",), lambda lf: log1mexp(torch.logsumexp(lf, -1)), "log1mexp(logsumexp(log_failure))"),
+        Rule(("survival",), safe_log, "safe_log(survival)"),
+        Rule(("failure",), lambda f: safe_log1m(f.sum(-1)), "safe_log1m(sum(failure))"),
+    ),
+    "density": (
+        Rule(("log_density",), torch.exp, "exp(log_density)"),
+        Rule(("hazard", "survival"), lambda h, s: h * s.unsqueeze(-1), "hazard * survival"),
+        Rule(("log_hazard", "log_survival"), lambda lh, ls: torch.exp(lh + ls.unsqueeze(-1)),
+             "exp(log_hazard + log_survival)"),
+    ),
+    "log_density": (
+        Rule(("log_hazard", "log_survival"), lambda lh, ls: lh + ls.unsqueeze(-1), "log_hazard + log_survival"),
+        Rule(("density",), safe_log, "safe_log(density)"),
+    ),
+    "hazard": (
+        Rule(("log_hazard",), torch.exp, "exp(log_hazard)"),
+        Rule(("log_density", "log_survival"), lambda lf, ls: torch.exp(lf - ls.unsqueeze(-1)),
+             "exp(log_density - log_survival)"),
+        Rule(("density", "survival"), _hazard_from_plain, "density / clamp(survival, epsilon, 1)", takes_module=True),
+    ),
+    "log_hazard": (
+        Rule(("log_density", "log_survival"), lambda lf, ls: lf - ls.unsqueeze(-1), "log_density - log_survival"),
+        Rule(("hazard",), safe_log, "safe_log(hazard)"),
+    ),
+}
+
+
+def derivation(target, inputs):
+    r"""Declare a method as the way a module derives one quantity from others.
+
+    Parameters
+    ----------
+    target : str
+        Quantity computed by the method, one of ``QUANTITIES``.
+    inputs : sequence of str
+        Quantities the method receives, in order, after self.
+
+    Returns
+    -------
+    callable
+        Decorator registering the method; the method itself is unchanged.
+
+    Raises
+    ------
+    ValueError
+        If target or inputs are not quantities, or target is among inputs.
+
+    Notes
+    -----
+    The method must compute the target only from its arguments, without
+    calling quantity methods of the module, so the dependency is known.
+    Per-cause arguments carry a trailing cause axis (of length one for
+    single-risk modules), survival and log_survival have none, and the
+    result must follow the same layout. The rule replaces every rule of
+    the shared table for the target, for the class and its subclasses.
+
+    Examples
+    --------
+    >>> class MyWeibull(WeibullSurvivalModule):
+    ...     @derivation("log_failure", inputs=("failure",))
+    ...     def _log_failure(self, failure):
+    ...         return torch.log(failure)
+    """
+    inputs = tuple(inputs)
+    if target not in QUANTITIES or not set(inputs) <= set(QUANTITIES) or target in inputs:
+        raise ValueError(f"cannot derive {target!r} from {inputs}: both must be among {QUANTITIES}, "
+                         "and the target cannot be one of its inputs")
+
+    def decorate(method):
+        method._survcraft_derivation = (target, inputs)
+        return method
+    return decorate
+
+
+def _routed_rule(target, inputs):
+    r"""Return the shared rule computing target from exactly the given inputs."""
+    for rule in DERIVATIONS.get(target, ()):
+        if set(rule.inputs) == set(inputs):
+            return rule
+    options = [rule.inputs for rule in DERIVATIONS.get(target, ())]
+    raise ValueError(f"no rule computes {target!r} from {tuple(inputs)}; available inputs: {options}")
+
+
+def _pinned_rules(cls, direct):
+    r"""Collect the rules fixed by ``routes`` and ``@derivation`` along the class hierarchy."""
+    pinned = {}
+    for klass in reversed(cls.__mro__):
+        own = {target: _routed_rule(target, inputs) for target, inputs in vars(klass).get("routes", {}).items()}
+        for method in vars(klass).values():
+            spec = getattr(method, "_survcraft_derivation", None)
+            if spec is None:
+                continue
+            target, inputs = spec
+            if target in own:
+                raise ValueError(f"{klass.__name__} declares both a route and a derivation for {target!r}")
+            own[target] = Rule(inputs, method, f"{method.__name__}({', '.join(inputs)})", takes_module=True)
+        pinned.update(own)
+    implemented = set(pinned) & direct
+    if implemented:
+        raise ValueError(f"{cls.__name__} implements {sorted(implemented)} directly, so they cannot be routed or derived")
+    return pinned
+
+
+def _resolve(direct, pinned, single_cause):
+    r"""Choose the rule of every reachable quantity that is not direct.
+
+    Each derived quantity costs one plus the cost of its inputs, direct ones
+    costing nothing: the cheapest rule wins, the table order breaking ties.
+    A pinned target uses its pinned rule only. Every chosen rule costs more
+    than its inputs, so the plan is acyclic.
+    """
+    best, plan = {q: (0, 0) for q in direct}, {}
+    changed = True
+    while changed:
+        changed = False
+        for target, rules in DERIVATIONS.items():
+            if target in direct:
+                continue
+            for index, rule in enumerate((pinned[target],) if target in pinned else rules):
+                if (rule.single_cause and not single_cause) or not all(i in best for i in rule.inputs):
+                    continue
+                candidate = (1 + sum(best[i][0] for i in rule.inputs), index)
+                if candidate < best.get(target, (math.inf, 0)):
+                    best[target], plan[target] = candidate, rule
+                    changed = True
+    return plan
+
+
+def _per_sample_modes(direct, plan, declared, joint_override):
+    r"""Modes accepting per-sample times: declared direct ones and those derived only from them."""
+    def leaves(q):
+        return {q} if q in direct else set().union(*(leaves(i) for i in plan[q].inputs))
+
+    modes = {q for q in direct | plan.keys() if leaves(q) <= declared}
+    if ("survival_and_density" in declared) if joint_override else set(JOINT_OUTPUTS) <= modes:
+        modes.add("survival_and_density")
+    return frozenset(modes)
+
+
+_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
+# (class, calling method, called quantity) already warned about
+_WARNED_CALLS = set()
+
+
+def _guard_direct(name, method):
+    r"""Wrap a direct quantity method with the call tracking of BaseSurvivalModule."""
+    @functools.wraps(method)
+    def guarded(self, params, times):
+        return self._track_quantity(name, True, lambda: method(self, params, times))
+    guarded._survcraft_guarded = True
+    return guarded
+
+
 class BaseSurvivalModule(torch.nn.Module):
     r"""Define parameter preprocessing and survival prediction contracts.
 
@@ -302,6 +552,9 @@ class BaseSurvivalModule(torch.nn.Module):
         Whether to check value ranges.
     modes : set of str
         Accepted output modes; acceptance does not imply implementation.
+    routes : dict of str to tuple of str
+        Class attribute, empty by default: for a derived quantity, the
+        inputs of the shared rule to use instead of the default choice.
 
     Notes
     -----
@@ -334,17 +587,37 @@ class BaseSurvivalModule(torch.nn.Module):
     same code. Other modes fall back to evaluating the shared vector of all
     ``n_samples * m`` times and gathering each sample's own entries: always
     correct, as costly as the matrix. Subclasses opt in per mode, which a
-    contract test checks against the fallback.
+    contract test checks against the fallback. A derived quantity (see
+    below) accepts per-sample times exactly when the direct quantities it
+    is computed from do, whatever ``per_sample_modes`` says about it.
 
-    Subclasses must override at least one of failure or survival to avoid
-    mutual recursion, and implement density or override hazard if needed.
-    Unimplemented summary modes raise NotImplementedError. The default
-    identities are :math:`F=1-S`, :math:`S=1-F`, and
-    :math:`h=f/\operatorname{clamp}(S,\epsilon,1)`. The log modes default to
-    :func:`safe_log` of the corresponding mode (floored at :math:`\log
-    10^{-12}`), except that without an analytic hazard
-    :math:`\log h=\log f-\log S`; override them where a formula in log space
-    is more accurate, e.g. in the tails.
+    Direct and derived quantities. Overriding a time quantity method
+    (``failure``, ``survival``, ``density``, ``hazard`` or a log mode)
+    declares it **direct**: an analytic formula of the module. The others
+    are **derived** from them by the pointwise rules of ``DERIVATIONS``,
+    without integration or differentiation. Each derived quantity uses the
+    rule with the fewest derivation steps from direct quantities, ties going
+    to the more stable rule, e.g. :math:`S=1-\sum_kF_k` from a direct F,
+    :math:`\log F=\operatorname{log1mexp}(\log S)` from a direct log S, and
+    :math:`\log h=\log f-\log S`. Logarithms of plain quantities are taken
+    with :func:`safe_log` and :func:`safe_log1m` (floored at :math:`\log
+    10^{-12}`); the hazard from plain f and S is
+    :math:`f/\operatorname{clamp}(S,\epsilon,1)`. A module must implement,
+    for each cause, one of ``failure`` and ``log_failure`` (``survival`` or
+    ``log_survival`` suffices with a single cause) and one of ``density``,
+    ``log_density``, ``hazard`` and ``log_hazard``; a quantity that cannot
+    be derived raises NotImplementedError. :meth:`explain_derivations`
+    shows the resulting choices.
+
+    To change how a quantity is derived, do not override its method with
+    a formula calling other quantities: the module would take it as direct.
+    Choose another rule of the table with the class attribute ``routes``,
+    e.g. ``routes = {"log_failure": ("failure",)}``, or supply a formula
+    with :func:`derivation`. Both are checked when the class is created. A
+    direct method calling another quantity method of the same module emits
+    a warning, and a call cycle raises RuntimeError.
+
+    Unimplemented summary modes raise NotImplementedError.
     ``forward`` clamps F and S to [0, 1], log F and log S to nonpositive
     values, other quantities except risk, log f and log h to nonnegative
     values, and leaves NaNs unchanged. Range checks do not check
@@ -364,10 +637,11 @@ class BaseSurvivalModule(torch.nn.Module):
     Single-risk modules have ``n_causes = 1``: their methods return the
     all-cause quantities without a cause axis and ``forward`` adds a unit
     one, so losses handle every module through the same layout. Methods of
-    modules with ``n_causes > 1`` return the cause axis themselves and must
-    override both failure and survival; see
-    :class:`CompetingRisksSurvivalModule`. Composite modules evaluate their
-    components with ``_evaluate``, i.e. ``forward`` without the unit axis.
+    modules with ``n_causes > 1`` return the cause axis themselves; see
+    :class:`CompetingRisksSurvivalModule`. The derivation rules are shared:
+    sums over causes become identities with a single cause. Composite
+    modules evaluate their components with ``_evaluate``, i.e. ``forward``
+    without the unit axis.
 
     See Also
     --------
@@ -395,6 +669,125 @@ class BaseSurvivalModule(torch.nn.Module):
     # modes whose methods accept per-sample times (n_samples, m) directly;
     # the others are evaluated through the shared-vector fallback
     per_sample_modes = frozenset()
+    # derived quantity -> inputs of the shared rule to use instead of the default
+    routes = {}
+    # set for each subclass by __init_subclass__: the direct quantities, the
+    # derivation plan and the per-sample modes, for one cause (True) or more
+    _direct = frozenset()
+    _plans = {True: {}, False: {}}
+    _per_sample = {True: frozenset(), False: frozenset()}
+
+    def __init_subclass__(cls, **kwargs):
+        r"""Detect the direct quantities of a subclass and plan the derivation of the others.
+
+        Raises
+        ------
+        ValueError
+            If ``routes`` or :func:`derivation` are invalid: unknown rule,
+            direct target, or target that its inputs cannot reach.
+        """
+        super().__init_subclass__(**kwargs)
+        for name in QUANTITIES:
+            method = vars(cls).get(name)
+            if callable(method) and not getattr(method, "_survcraft_guarded", False):
+                setattr(cls, name, _guard_direct(name, method))
+        cls._direct = frozenset(q for q in QUANTITIES if getattr(cls, q) is not getattr(BaseSurvivalModule, q))
+        pinned = _pinned_rules(cls, cls._direct)
+        cls._plans = {single: _resolve(cls._direct, pinned, single) for single in (True, False)}
+        unreachable = [t for t in pinned if not any(t in plan for plan in cls._plans.values())]
+        if unreachable:
+            raise ValueError(f"{cls.__name__} routes or derives {unreachable} from quantities it cannot compute")
+        joint_override = cls.survival_and_density is not BaseSurvivalModule.survival_and_density
+        cls._per_sample = {single: _per_sample_modes(cls._direct, plan, cls.per_sample_modes, joint_override)
+                           for single, plan in cls._plans.items()}
+
+    @classmethod
+    def explain_derivations(cls, n_causes=1):
+        r"""Describe how each time quantity is obtained.
+
+        Parameters
+        ----------
+        n_causes : int, default=1
+            Number of causes; some rules hold only for a single cause.
+
+        Returns
+        -------
+        str
+            One line per quantity: ``direct``, the formula deriving it, or
+            ``unavailable``.
+
+        Examples
+        --------
+        >>> print(WeibullSurvivalModule.explain_derivations())  # doctest: +ELLIPSIS
+        failure <- -expm1(log_survival)
+        ...
+        """
+        plan = cls._plans[n_causes == 1]
+        return "\n".join(
+            f"{q}: direct" if q in cls._direct else f"{q} <- {plan[q].doc}" if q in plan else f"{q}: unavailable"
+            for q in QUANTITIES
+        )
+
+    def _track_quantity(self, name, direct, compute):
+        r"""Run compute() as the evaluation of a quantity, checking calls between quantities.
+
+        A direct method calling another quantity method of the same module
+        gets a one-time warning: its dependency is hidden from the
+        derivation plan. A quantity re-entered while being evaluated raises
+        RuntimeError instead of recursing forever. Skipped while compiling.
+        """
+        if _is_compiling():
+            return compute()
+        stack = self.__dict__.setdefault("_quantity_stack", [])
+        if any(active == name for active, _ in stack):
+            chain = " -> ".join([active for active, _ in stack] + [name])
+            raise RuntimeError(
+                f"{type(self).__name__} evaluates {name} while computing it ({chain}): an override that calls "
+                "other quantities must declare them, with the class attribute routes or with @derivation"
+            )
+        if stack and stack[-1][1] and (type(self), stack[-1][0], name) not in _WARNED_CALLS:
+            _WARNED_CALLS.add((type(self), stack[-1][0], name))
+            warn(f"{type(self).__name__}.{stack[-1][0]} calls {name}: overriding {stack[-1][0]} declares it "
+                 "direct (analytic); if it is computed from other quantities, declare it with the class "
+                 "attribute routes or with @derivation instead")
+        stack.append((name, direct))
+        try:
+            return compute()
+        finally:
+            stack.pop()
+
+    def _derive(self, target, params, times, cache):
+        r"""Evaluate a quantity from the direct methods and the derivation plan, memoized in cache.
+
+        Per-cause quantities keep a trailing cause axis, of length one for
+        single-risk modules.
+        """
+        if target not in cache:
+            if target in self._direct:
+                out = getattr(self, target)(params, times)
+                if self.n_causes == 1 and target in CAUSE_MODES:
+                    out = out.unsqueeze(-1)
+            else:
+                rule = self._plans[self.n_causes == 1].get(target)
+                if rule is None:
+                    alternative = " (or one of survival, log_survival with a single cause)" if self.n_causes == 1 else ""
+                    raise NotImplementedError(
+                        f"{type(self).__name__} cannot compute {target}: implement one of failure, log_failure"
+                        f"{alternative} and one of density, log_density, hazard, log_hazard"
+                    )
+                inputs = [self._derive(name, params, times, cache) for name in rule.inputs]
+                out = rule.fn(self, *inputs) if rule.takes_module else rule.fn(*inputs)
+            cache[target] = out
+        return cache[target]
+
+    def _strip_cause_axis(self, name, value):
+        r"""Return a value of _derive in the layout of the methods, without the unit cause axis."""
+        return value.squeeze(-1) if self.n_causes == 1 and name in CAUSE_MODES else value
+
+    def _derived(self, target, params, times):
+        r"""Evaluate a derived quantity for its default method."""
+        return self._track_quantity(
+            target, False, lambda: self._strip_cause_axis(target, self._derive(target, params, times, {})))
 
     def __init__(self, params, epsilon: float = 1e-8, enable_checks: bool = False):
         r"""Initialize parameter groups and registered distribution state.
@@ -659,13 +1052,14 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        Modes in ``per_sample_modes`` receive the matrix directly: O(n m).
+        Modes accepting per-sample times (see the :class:`BaseSurvivalModule`
+        notes) receive the matrix directly: O(n m).
         Otherwise the shared vector of all n m times is evaluated, giving an
         (n, n m) matrix, and each sample's own block is read off its
         diagonal: O(n^2 m), the cost of the shared-time layout.
         """
         method = getattr(self, mode)
-        if mode in self.per_sample_modes:
+        if mode in self._per_sample[self.n_causes == 1]:
             return method(params, times)
         n, m = times.shape
 
@@ -677,7 +1071,9 @@ class BaseSurvivalModule(torch.nn.Module):
         # shared vector of all n*m times: (n, n*m[, K]), or a triple of them
         return _map_outputs(own_block, method(params, times.reshape(-1)))
 
-    # basic implementations from the definition (one of failure or survival must be reimplemented to avoid circularity)
+    # Default time quantities: derived from the direct ones through the
+    # shared DERIVATIONS table (see the BaseSurvivalModule notes). Overriding
+    # one of them declares it direct.
     def failure(self, params, times):
         r"""Return cumulative failure probabilities F(t).
 
@@ -696,12 +1092,11 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        Default implementation is 1 - survival, valid for a single cause;
-        override at least one of the pair (both when ``n_causes > 1``).
+        Derived from the direct quantities unless overridden, e.g.
+        ``-expm1(log_survival)`` or ``1 - survival`` with a single cause; see
+        :meth:`explain_derivations`.
         """
-        return 1.0 - self.survival(params, times)
-
-    #  raise NotImplementedError(f'failure() not implemented in {type(self)}')
+        return self._derived("failure", params, times)
 
     def survival_and_density(self, params, times):
         r"""Return survival S(t), density f(t) and hazard h(t) in one call.
@@ -721,20 +1116,15 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        The default calls survival and density separately, and computes the
-        hazard from them unless the class overrides hazard. Override it when
-        the three share intermediate results, e.g. a density obtained from
-        the survival by finite differences or from the same component
-        evaluations. Per-sample times reach the override only if the class
-        lists ``survival_and_density`` in ``per_sample_modes``.
+        The default evaluates the three quantities together, so direct and
+        derived intermediate results, e.g. a log survival, are computed once.
+        Override it when the three share other intermediate results, e.g.
+        the same component evaluations. Per-sample times reach the override
+        only if the class lists ``survival_and_density`` in ``per_sample_modes``.
         """
-        survival, density = self.survival(params, times), self.density(params, times)
-        if type(self).hazard is BaseSurvivalModule.hazard:
-            # default hazard: reuse survival and density instead of recomputing them
-            hazard = density / torch.clamp(survival, self.epsilon, 1.0)
-        else:
-            hazard = self.hazard(params, times)
-        return survival, density, hazard
+        cache = {}
+        return tuple(self._strip_cause_axis(name, self._derive(name, params, times, cache))
+                     for name in JOINT_OUTPUTS)
 
     def survival(self, params, times):
         r"""Return survival probabilities S(t).
@@ -754,10 +1144,11 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        Default implementation is 1 - failure, valid for a single cause;
-        override at least one of the pair (both when ``n_causes > 1``).
+        Derived from the direct quantities unless overridden, e.g.
+        ``1 - sum(failure)`` or ``exp(log_survival)``; see
+        :meth:`explain_derivations`.
         """
-        return 1.0 - self.failure(params, times)
+        return self._derived("survival", params, times)
 
     def hazard(self, params, times):
         r"""Return the instantaneous hazard h(t).
@@ -777,11 +1168,11 @@ class BaseSurvivalModule(torch.nn.Module):
 
         Notes
         -----
-        Default implementation is density / clamp(survival, epsilon, 1).
+        Derived from the direct quantities unless overridden, e.g.
+        ``density / clamp(survival, epsilon, 1)`` or
+        ``exp(log_density - log_survival)``; see :meth:`explain_derivations`.
         """
-        return self.density(params, times) / torch.clamp(self.survival(params, times), self.epsilon, 1.0)
-
-
+        return self._derived("hazard", params, times)
 
     def density(self, params, times):
         r"""Return the event-time probability density f(t).
@@ -802,15 +1193,14 @@ class BaseSurvivalModule(torch.nn.Module):
         Raises
         ------
         NotImplementedError
-            If the subclass does not implement this quantity.
+            If the module implements no density, hazard or log of either.
 
         Notes
         -----
-        Subclasses must supply a density implementation when this mode is used.
+        Derived from the direct quantities unless overridden, e.g.
+        ``hazard * survival``; see :meth:`explain_derivations`.
         """
-        raise NotImplementedError(
-            f"density method not implemented in {type(self).__name__}"
-        )
+        return self._derived("density", params, times)
 
     def log_failure(self, params, times):
         r"""Return the natural logarithm of the cumulative failure probabilities F(t).
@@ -826,16 +1216,15 @@ class BaseSurvivalModule(torch.nn.Module):
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping, at least
-            log(1e-12) for the defaults.
+            Values before forward applies output clamping.
 
         Notes
         -----
-        Default implementation is safe_log(failure), floored at log(1e-12).
-        Override it with a formula computed in log space where the default
-        loses precision.
+        Derived from the direct quantities unless overridden, e.g.
+        ``log1mexp(log_survival)`` or ``safe_log(failure)``, floored at
+        log(1e-12); see :meth:`explain_derivations`.
         """
-        return safe_log(self.failure(params, times))
+        return self._derived("log_failure", params, times)
 
     def log_survival(self, params, times):
         r"""Return the natural logarithm of the survival probabilities S(t).
@@ -851,16 +1240,15 @@ class BaseSurvivalModule(torch.nn.Module):
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping, at least
-            log(1e-12) for the defaults.
+            Values before forward applies output clamping.
 
         Notes
         -----
-        Default implementation is safe_log(survival), floored at log(1e-12).
-        Override it with a formula computed in log space where the default
-        loses precision.
+        Derived from the direct quantities unless overridden, e.g.
+        ``log1mexp(logsumexp(log_failure))`` or ``safe_log1m(sum(failure))``,
+        floored at log(1e-12); see :meth:`explain_derivations`.
         """
-        return safe_log(self.survival(params, times))
+        return self._derived("log_survival", params, times)
 
     def log_density(self, params, times):
         r"""Return the natural logarithm of the event-time probability density f(t).
@@ -876,16 +1264,15 @@ class BaseSurvivalModule(torch.nn.Module):
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping, at least
-            log(1e-12) for the defaults.
+            Values before forward applies output clamping.
 
         Notes
         -----
-        Default implementation is safe_log(density), floored at log(1e-12).
-        Override it with a formula computed in log space where the default
-        loses precision.
+        Derived from the direct quantities unless overridden, e.g.
+        ``log_hazard + log_survival`` or ``safe_log(density)``; see
+        :meth:`explain_derivations`.
         """
-        return safe_log(self.density(params, times))
+        return self._derived("log_density", params, times)
 
     def log_hazard(self, params, times):
         r"""Return the natural logarithm of the instantaneous hazard h(t).
@@ -901,21 +1288,15 @@ class BaseSurvivalModule(torch.nn.Module):
         Returns
         -------
         torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping, at least
-            log(1e-12) for the defaults.
+            Values before forward applies output clamping.
 
         Notes
         -----
-        Default implementation is safe_log(hazard) when the class overrides
-        hazard, and log_density - log_survival otherwise; the latter is 0
-        where both density and survival are below the floor 1e-12. Override
-        it with a formula computed in log space where the default loses
-        precision.
+        Derived from the direct quantities unless overridden, e.g.
+        ``log_density - log_survival`` or ``safe_log(hazard)``; see
+        :meth:`explain_derivations`.
         """
-        if type(self).hazard is not BaseSurvivalModule.hazard:
-            # an analytic hazard is more accurate than the ratio of two floored values
-            return safe_log(self.hazard(params, times))
-        return self.log_density(params, times) - self.log_survival(params, times)
+        return self._derived("log_hazard", params, times)
 
     def expected_time(self, params):
         r"""Return the expected event time.
@@ -1253,25 +1634,6 @@ class ExponentialSurvivalModule(BaseSurvivalModule):
         l = params["scale"]
         return torch.log(l) - times * l
 
-    def log_failure(self, params, times):
-        r"""Return the exact log failure log(1 - exp(-scale * t)).
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return log1mexp(self.log_survival(params, times))
-
-
 class WeibullSurvivalModule(BaseSurvivalModule):
     r"""Model a Weibull distribution with positive time scale and shape.
 
@@ -1363,19 +1725,7 @@ class WeibullSurvivalModule(BaseSurvivalModule):
         WeibullSurvivalModule : Parameterization and implemented formulas.
         BaseSurvivalModule : Shared tensor and device contract.
         """
-        l, k = params["scale"], params["shape"]
-        l = l.clamp_min(torch.finfo(l.dtype).tiny)
-        zero_times = times == 0
-        safe_times = torch.where(zero_times, torch.ones_like(times), times)
-        # Clamp before exponentiation: clamping an overflowing power afterwards
-        # leaves inf * 0 in its backward pass, even with finite predictions.
-        log_power = k * (torch.log(safe_times) - torch.log(l))
-        
-        # Keep the inner exponential finite, with margin for rounding.
-        max_log_power = math.log(torch.finfo(log_power.dtype).max) - 1.0
-        power = torch.exp(log_power.clamp(max=max_log_power))
-        #power = torch.exp(log_power.clamp(max=math.log(20.0)))
-        return torch.where(zero_times, torch.ones_like(power), torch.exp(-power))
+        return self._survival(params, times)
 
     def density(self, params, times):
         r"""Return the event-time probability density f(t).
@@ -1402,7 +1752,7 @@ class WeibullSurvivalModule(BaseSurvivalModule):
         # defined to be zero: masking the product afterwards is too late.
         positive_times = times > 0.0
         safe_times = times.masked_fill(~positive_times, 1.0)
-        density = self.hazard(params, safe_times) * self.survival(params, safe_times)
+        density = self._hazard(params, safe_times) * self._survival(params, safe_times)
         return density.masked_fill(~positive_times, 0.0)
 
     def hazard(self, params, times):
@@ -1426,6 +1776,26 @@ class WeibullSurvivalModule(BaseSurvivalModule):
         WeibullSurvivalModule : Parameterization and implemented formulas.
         BaseSurvivalModule : Shared tensor and device contract.
         """
+        return self._hazard(params, times)
+
+    # Formulas shared by survival, hazard and density: density calls them
+    # instead of the quantity methods, which the module tracks as direct.
+    def _survival(self, params, times):
+        l, k = params["scale"], params["shape"]
+        l = l.clamp_min(torch.finfo(l.dtype).tiny)
+        zero_times = times == 0
+        safe_times = torch.where(zero_times, torch.ones_like(times), times)
+        # Clamp before exponentiation: clamping an overflowing power afterwards
+        # leaves inf * 0 in its backward pass, even with finite predictions.
+        log_power = k * (torch.log(safe_times) - torch.log(l))
+        
+        # Keep the inner exponential finite, with margin for rounding.
+        max_log_power = math.log(torch.finfo(log_power.dtype).max) - 1.0
+        power = torch.exp(log_power.clamp(max=max_log_power))
+        #power = torch.exp(log_power.clamp(max=math.log(20.0)))
+        return torch.where(zero_times, torch.ones_like(power), torch.exp(-power))
+
+    def _hazard(self, params, times):
         l, k = params["scale"], params["shape"]
         zero_times = times == 0
         safe_times = times.masked_fill(zero_times, 1.0)
@@ -1538,43 +1908,6 @@ class WeibullSurvivalModule(BaseSurvivalModule):
         zero_limit = torch.where(k == 1, -torch.log(l), torch.full_like(l, float("-inf")))
         zero_limit = zero_limit.masked_fill(k < 1, float("inf"))
         return torch.where(zero_times, zero_limit, log_hazard)
-
-    def log_density(self, params, times):
-        r"""Return the exact log density log_hazard + log_survival, with the limits of log_hazard at t = 0.
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return self.log_hazard(params, times) + self.log_survival(params, times)
-
-    def log_failure(self, params, times):
-        r"""Return the exact log failure log(1 - S(t)).
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return log1mexp(self.log_survival(params, times))
-
 
 class LogNormalSurvivalModule(BaseSurvivalModule):
     r"""Model a log-normal distribution with a free log mean.
@@ -1840,27 +2173,6 @@ class LogNormalSurvivalModule(BaseSurvivalModule):
         w = self._standardized(params, times)
         return -0.5 * torch.square(w) - torch.log(times + self.epsilon) - torch.log(sigma * self.sqrt2pi)
 
-    def log_hazard(self, params, times):
-        r"""Return the exact log hazard log_density - log_survival.
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return self.log_density(params, times) - self.log_survival(params, times)
-
-    def hazard(self, params, times):
-        return torch.exp(self.log_hazard(params, times))
-
 class LevySurvivalModule(BaseSurvivalModule):
     r"""Model a zero-location Lévy first-passage distribution.
 
@@ -2120,25 +2432,6 @@ class LevySurvivalModule(BaseSurvivalModule):
                        - 1.5 * torch.log(D * safe_times))
         return log_density.masked_fill(~positive, float("-inf"))
 
-    def log_hazard(self, params, times):
-        r"""Return the exact log hazard log_density - log_survival; -inf at t = 0.
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return self.log_density(params, times) - self.log_survival(params, times)
-
-
 class InverseGaussianSurvivalModule(BaseSurvivalModule):
     r"""Model a unit-diffusion first-passage time with negative drift.
 
@@ -2281,30 +2574,6 @@ class InverseGaussianSurvivalModule(BaseSurvivalModule):
     #    term1 = Phi((mu * times + x0) / torch.sqrt(times))
     #    term2 = torch.exp(-2 * x0 * mu) * Phi((mu * times - x0) / torch.sqrt(times))
     #    return term1 - term2
-
-    def failure(self, params, times):
-        # CDF
-        r"""Return cumulative failure probabilities F(t).
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,)
-            Shared nonnegative evaluation times on the module device.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values from the class formula, before forward output clamping.
-
-        See Also
-        --------
-        InverseGaussianSurvivalModule : Parameterization and implemented formulas.
-        BaseSurvivalModule : Shared tensor and device contract.
-        """
-        return 1 - self.survival(params, times)
 
     def density(self, params, times):
         r"""Return the event-time probability density f(t).
@@ -2810,29 +3079,6 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
         baseline_hazard = self._baseline("hazard", times)
         return params["relative_risk"] * baseline_hazard
 
-    def density(self, params, times):
-        r"""Return the event-time probability density f(t).
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,)
-            Shared nonnegative evaluation times on the module device.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values from the class formula, before forward output clamping.
-
-        See Also
-        --------
-        ProportionalHazardSurvivalModule : Parameterization and implemented formulas.
-        BaseSurvivalModule : Shared tensor and device contract.
-        """
-        return self.hazard(params, times) * self.survival(params, times)
-
     def risk(self, params):
         r"""Return a score whose larger values indicate earlier events.
 
@@ -2892,43 +3138,6 @@ class ProportionalHazardSurvivalModule(BaseSurvivalModule):
             Values before forward applies output clamping.
         """
         return torch.log(params["relative_risk"]) + self._baseline("log_hazard", times)
-
-    def log_density(self, params, times):
-        r"""Return log_hazard + log_survival.
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return self.log_hazard(params, times) + self.log_survival(params, times)
-
-    def log_failure(self, params, times):
-        r"""Return log(1 - S(t)) from the exact log survival.
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return log1mexp(self.log_survival(params, times))
-
 
 class AcceleratedFailureTimeSurvivalModule(BaseSurvivalModule):
     r"""Rescale a shared baseline time by a positive relative risk.
@@ -3539,30 +3748,12 @@ class MixtureSurvivalModule(BaseSurvivalModule):
         """
         return self._logsumexp_baselines("log_density", params, times)
 
-    def log_hazard(self, params, times):
-        r"""Return log_density - log_survival.
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Transformed groups from preprocess_params, normally with shape
-            (n_samples, group_width); see BaseSurvivalModule.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times)
-            Values before forward applies output clamping.
-        """
-        return self.log_density(params, times) - self.log_survival(params, times)
-
     # def median_time(self, params):
     # FIXME check if this is correct, I do not think that the mixture median is the average of the medians!
     #    return self._average_baselines("median_time", params)
 
 
-class CompetingRisksSurvivalModule(BaseSurvivalModule):
+Lclass CompetingRisksSurvivalModule(BaseSurvivalModule):
     r"""Combine independent cause modules into competing risks.
 
     Parameters
@@ -3622,11 +3813,11 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
     hazards), and ``density`` :math:`=h_kS=f_k\prod_{j\neq k}S_j` (the
     subdensities). Training with
     :class:`survcraft.loss_modules.FullLikelihoodLoss` therefore never
-    integrates. Their logarithms are built from the log modes of the cause
-    modules, so log-space overrides of those are used: ``log_survival``
-    :math:`=\sum_k\log S_k`, ``log_hazard`` :math:`=\log h_k`, and
-    ``log_density`` :math:`=\log h_k+\log S`. ``log_failure`` is the
-    logarithm of ``failure``.
+    integrates. ``log_survival`` :math:`=\sum_k\log S_k` and ``log_hazard``
+    :math:`=\log h_k` are built from the log modes of the cause modules, so
+    log-space formulas of those are used; ``log_density``
+    :math:`=\log h_k+\log S` and ``log_failure`` (the safe logarithm of
+    ``failure``) are derived from them (see :class:`BaseSurvivalModule`).
 
     Only ``failure``, the cumulative incidence functions :math:`F_k`,
     requires a quadrature. It is evaluated on the sorted union of zero, the
@@ -3866,25 +4057,6 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
             Log hazard of each cause module.
         """
         return self._stack_module_conditionals("log_hazard", params, times)
-
-    def log_density(self, params, times):
-        r"""Return the log subdensities log h_k(t) + log S(t).
-
-        Parameters
-        ----------
-        params : dict of str to torch.Tensor
-            Raw parameter group of each cause module.
-        times : torch.Tensor, shape (n_times,) or (n_samples, m)
-            Shared or per-sample nonnegative evaluation times on the module
-            device.
-
-        Returns
-        -------
-        torch.Tensor, shape (n_samples, n_times, n_causes)
-            Log density of observing cause k first at each time.
-        """
-        # summing logs avoids subtracting the possibly infinite log S_k
-        return self.log_hazard(params, times) + self.log_survival(params, times).unsqueeze(-1)
 
     def failure(self, params, times):
         r"""Return the cumulative incidence functions F_k(t) by product integration.
