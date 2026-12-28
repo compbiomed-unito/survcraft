@@ -180,6 +180,38 @@ plotting.plot_outputs(model, X[:20])
 plotting.plot_training_history(model)
 ```
 
+## Visual editor
+
+Predictors can also be assembled visually in a Jupyter notebook (JupyterLab,
+Notebook 7 or VS Code). Install the optional editor dependencies:
+
+```bash
+pip install "survcraft[editor]"
+```
+
+```python
+from survcraft.editor import edit_model
+
+editor = edit_model(model)  # or edit_model() for the default predictor
+```
+
+The predictor is drawn as a left-to-right data flow: features enter the input
+adapter, its raw parameters feed the survival adapter, and the predicted
+distribution feeds the losses, which are summed with their coefficients. Modules
+are boxes; mixtures, competing risks, proportional hazards and accelerated
+failure time models contain their components, and the lines carry the width of
+the parameter vectors passed between modules (the feature width is shown as `d`
+unless the model is fitted or `n_features=` is given). Click an empty slot or
+the ⇄ button of a box to choose a module, ⚙ to edit its parameters and ✕ to
+remove it; Undo and Redo are in the toolbar.
+
+Each click on "Save changes" builds a new, unfitted predictor in
+`editor.model` and the matching Python code in `editor.code`;
+`edit_model(model, on_save=callback)` also calls `callback(model)`. A notebook
+cannot pause a cell until a button is clicked, so read `editor.model` after
+saving. The editor uses no external resources. User-defined adapters are not
+listed yet.
+
 ## Tutorials
 
 Notebook tutorials are included in the repository under `tutorials/`:
