@@ -45,7 +45,6 @@ import warnings
 import math
 import functools
 
-
 CheckDivergence = Literal["warn", "raise", "no"]
 TensorPrediction = Union[Tensor, dict[str, Tensor]]
 def shape2str(x: Union[Tensor, numpy.ndarray]) -> str:
