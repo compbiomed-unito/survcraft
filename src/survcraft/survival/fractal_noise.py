@@ -4202,10 +4202,6 @@ def fractal_noise_generator(steps, backbone=2):
         b = bb
     return b
 
-
-import numpy  # FIXME can we just use torch?
-
-
 class FractalNoiseSurvivalModule(BaseSurvivalModule):
     r"""Interpolate a random failure curve and a separate density profile.
 

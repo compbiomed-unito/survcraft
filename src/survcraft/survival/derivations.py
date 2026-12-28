@@ -315,11 +315,6 @@ def safe_log1m(x, epsilon=1e-12):
 # none. Each rule computes a target from its inputs, and the rules of a target
 # are listed from the most to the least numerically stable.
 
-# all time quantities, in a fixed order
-QUANTITIES = ("failure", "survival", "density", "hazard",
-              "log_failure", "log_survival", "log_density", "log_hazard")
-
-
 class Rule(NamedTuple):
     r"""One way of computing a quantity from others.
 

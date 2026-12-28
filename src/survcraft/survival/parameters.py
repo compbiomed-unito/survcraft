@@ -17,15 +17,6 @@ from typing import Callable, NamedTuple
 import torch
 from warnings import warn
 
-# for compatibility with older torch version (e.g. 1.4)
-if not hasattr(torch, "pi"):
-    import math
-
-    torch.pi = math.pi
-if not hasattr(torch, "square"):
-    torch.square = lambda x: x * x
-
-
 class SurvivalParameter(torch.nn.Module):
     r"""Transform a named group of unconstrained distribution parameters.
 
