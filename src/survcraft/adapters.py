@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from . import input_modules
+from .inputs.feed_forward import FeedForwardNet
+from .inputs.linear_function import LinearFunctionInputModule
 from . import survival_modules
 from sklearn.base import BaseEstimator
 from . import loss_modules
@@ -211,9 +212,9 @@ class LinearFunctionInputAdapter(BaseInputAdapter):
 
     See Also
     --------
-    survcraft.input_modules.LinearFunctionInputModule : Affine implementation.
+    survcraft.inputs.LinearFunctionInputModule : Affine implementation.
     """
-    module_class = input_modules.LinearFunctionInputModule
+    module_class = LinearFunctionInputModule
     simulation_only: ClassVar[bool] = True
 
     mode: Literal["identity", "random"] = "identity"
@@ -248,9 +249,9 @@ class FeedForwardNetAdapter(BaseInputAdapter):
 
     See Also
     --------
-    survcraft.input_modules.FeedForwardNet : Network implementation.
+    survcraft.inputs.FeedForwardNet : Network implementation.
     """
-    module_class = input_modules.FeedForwardNet
+    module_class = FeedForwardNet
 
     hidden_sizes: Sequence[int] = field(default_factory=list)
     #shape: Optional[(Literal['barrel'], Literal['input'] | int, int)] = None

@@ -10,7 +10,7 @@ is implemented.
 from . import adapters
 from . import survival_modules
 from . import loss_modules
-from . import input_modules
+from . import inputs
 import inspect
 
 from .util import get_subclasses_in_module
@@ -18,7 +18,7 @@ from .util import get_subclasses_in_module
 stuff = [
     ('Input adapters', adapters, adapters.BaseInputAdapter),
     ('Survival adapters', adapters, adapters.BaseSurvivalAdapter),
-    ('Input modules', input_modules, input_modules.BaseInputModule),
+    ('Input modules', inputs, inputs.BaseInputModule),
     ('Survival modules', survival_modules, survival_modules.BaseSurvivalModule),
     ('Loss modules', loss_modules, loss_modules.BaseSurvivalLoss),
 ]
