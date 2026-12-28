@@ -405,7 +405,7 @@ def test_log_space_bce_keeps_saturated_terms_and_gradients(gpu_mode):
     # Reference: mean of -log S over at-risk pairs and -log F_k after events.
     grid = loss.get_times(events > 0, times)
     log_survival = model("log_survival", x, grid)
-    log_cif = torch.log(model("failure", x, grid).clamp_min(torch.finfo(torch.float32).tiny))
+    log_cif = model("log_failure", x, grid)
     at_risk = times[:, None] > grid
     after_event = ~at_risk & (events > 0)[:, None]
     event_terms = log_cif.gather(-1, (events - 1).clamp_min(0)[:, None, None].expand(-1, len(grid), 1))[..., 0]
@@ -413,6 +413,33 @@ def test_log_space_bce_keeps_saturated_terms_and_gradients(gpu_mode):
     torch.testing.assert_close(value, expected)
     # uncapped: saturated at-risk terms exceed torch's clamp of log terms at -100
     assert (-log_survival[at_risk]).max() > 100
+
+
+@pytest.mark.parametrize("gpu_mode", [False, True])
+def test_log_space_bce_accepts_zero_event_times(gpu_mode):
+    # log F(0) = -inf for a Weibull, which the default divergence check rejects;
+    # shape ~3 also makes (t / scale)^shape underflow at the smallest normal time
+    model = torch_model(sm.WeibullSurvivalModule())
+    with torch.no_grad():
+        model.input_module.weight.mul_(0.1)
+        model.input_module.bias.copy_(torch.tensor([0.0, 3.0]))
+    x, times = torch.randn(6, 3), torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 2.5])
+    events = torch.tensor([True, True, False, True, False, True])
+    value = lm.BCEBatchTimesLoss(gpu_mode=gpu_mode)(model, x, events, times)
+    grads = torch.autograd.grad(value, tuple(model.parameters()))
+    assert value.isfinite() and all(g.isfinite().all() for g in grads)
+
+
+@pytest.mark.xfail(raises=ValueError, strict=True,
+                   reason="log1mexp(log_survival) is -inf where the baseline survival rounds to one")
+def test_log_space_bce_zero_event_time_with_a_steep_proportional_hazard():
+    module = sm.ProportionalHazardSurvivalModule(sm.WeibullSurvivalModule())
+    with torch.no_grad():
+        module.baseline_params.fill_(3.0)  # baseline shape ~3
+    model = torch_model(module)
+    x, times = torch.randn(6, 3), torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 2.5])
+    events = torch.tensor([True, True, False, True, False, True])
+    lm.BCEBatchTimesLoss()(model, x, events, times)
 
 
 def test_competing_brier_gradients():

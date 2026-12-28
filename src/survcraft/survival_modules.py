@@ -1676,7 +1676,9 @@ class WeibullSurvivalModule(BaseSurvivalModule):
     Density is forced to zero at t=0, even when the mathematical limit is
     nonzero or infinite. Survival clipping imposes a positive tail floor;
     the density above is then not the derivative of the clipped CDF.
-    Failure uses 1 - S; risk is unimplemented.
+    Failure is exp(log_failure), where :meth:`log_failure` is exact and
+    finite for every t > 0, even where S rounds to one; risk is
+    unimplemented.
 
     Uses the shapes, modes, and device contract in :class:`BaseSurvivalModule`.
     Inherited epsilon and enable_checks options are forwarded to that class.
@@ -1882,6 +1884,44 @@ class WeibullSurvivalModule(BaseSurvivalModule):
         max_log_power = math.log(torch.finfo(log_power.dtype).max) - 1.0
         log_survival = -torch.exp(log_power.clamp(max=max_log_power))
         return log_survival.masked_fill(zero_times, 0.0)
+
+    def log_failure(self, params, times):
+        r"""Return the exact log failure log(1 - exp(-(t / scale)^shape)).
+
+        With :math:`a = k \log(t / \lambda)`, it is
+        :math:`\operatorname{log1mexp}(-e^{a})` while :math:`e^{a}` is at
+        least the dtype's machine epsilon, and :math:`a - e^{a} / 2` below,
+        with absolute error under :math:`e^{2a} / 24`. The second branch
+        stays finite where the power, and log1mexp(log_survival) with it,
+        underflows to zero, so log_failure is finite for every t > 0. At
+        t = 0 it is -inf with zero gradient.
+
+        Parameters
+        ----------
+        params : dict of str to torch.Tensor
+            Transformed groups from preprocess_params, normally with shape
+            (n_samples, group_width); see BaseSurvivalModule.
+        times : torch.Tensor, shape (n_times,) or (n_samples, m)
+            Shared or per-sample nonnegative evaluation times.
+
+        Returns
+        -------
+        torch.Tensor, shape (n_samples, n_times)
+            Values before forward applies output clamping.
+        """
+        k = params["shape"]
+        log_scaled, zero_times = self._log_scaled_times(params, times)
+        # same overflow guard as survival
+        max_log_power = math.log(torch.finfo(log_scaled.dtype).max) - 1.0
+        log_power = (k * log_scaled).clamp(max=max_log_power)
+        threshold = math.log(torch.finfo(log_power.dtype).eps)
+        small = log_power < threshold
+        # Each branch receives inputs valid for it, as in log1mexp, so the
+        # unselected one cannot produce -inf or NaN gradients.
+        log_small = log_power.clamp(max=threshold)
+        log_large = log_power.clamp(min=threshold)
+        log_failure = torch.where(small, log_small - 0.5 * torch.exp(log_small), log1mexp(-torch.exp(log_large)))
+        return log_failure.masked_fill(zero_times, float("-inf"))
 
     def log_hazard(self, params, times):
         r"""Return the exact log hazard log(shape / scale) + (shape - 1) log(t / scale).
@@ -3753,7 +3793,7 @@ class MixtureSurvivalModule(BaseSurvivalModule):
     #    return self._average_baselines("median_time", params)
 
 
-Lclass CompetingRisksSurvivalModule(BaseSurvivalModule):
+class CompetingRisksSurvivalModule(BaseSurvivalModule):
     r"""Combine independent cause modules into competing risks.
 
     Parameters

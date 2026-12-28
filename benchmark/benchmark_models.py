@@ -243,6 +243,17 @@ def _device(device):
     return str(resolved)
 
 
+def _resolve_device(device):
+    # Mirror SurvivalEstimator: a sequence is a list of candidates, one picked
+    # per fit. Validate (and warm up) every candidate before choosing.
+    if isinstance(device, str):
+        return _device(device)
+    candidates = [_device(item) for item in device]
+    if not candidates:
+        raise ValueError("Device list must not be empty")
+    return random.choice(candidates)
+
+
 def _synchronize(device):
     if torch.device(device).type == "cuda":
         torch.cuda.synchronize(device)
@@ -334,8 +345,7 @@ def _fit_case(factory, data, base, seed, scorer, warmup_epochs=0):
             if not isinstance(model, (ad.SurvivalPredictor, CoxPHSurvivalAnalysis)):
                 raise TypeError("A model factory must return a SurvivalPredictor")
             if isinstance(model, ad.SurvivalPredictor):
-                model.device = _device(model.device)
-                model.loss = model.loss.to(model.device)
+                model.device = _resolve_device(model.device)
                 options = model.get_params(deep=False)
                 row.update(device=model.device, options=options,
                            **{key: options[key] for key in (
@@ -347,7 +357,6 @@ def _fit_case(factory, data, base, seed, scorer, warmup_epochs=0):
                     try:
                         warmup = factory()
                         warmup.device = model.device
-                        warmup.loss = warmup.loss.to(model.device)
                         warmup.epochs = warmup_epochs
                         warmup.fit(data["X_train"], data["y_train"])
                         _synchronize(model.device)
@@ -359,7 +368,6 @@ def _fit_case(factory, data, base, seed, scorer, warmup_epochs=0):
                     stage = "construction"
                     model = factory()
                     model.device = row["device"]
-                    model.loss = model.loss.to(model.device)
                 device = model.device
             else:
                 device = "cpu"
@@ -414,8 +422,10 @@ def run_benchmark(models, datasets=None, *, repeats=3, warmup_epochs=1,
     models : mapping of str to callable
         Names mapped to zero-argument factories returning fresh SurvivalPredictor
         instances. Factories control all model options, including device, epochs,
-        input maps, nested survival adapters, and composed losses. Devices must
-        be CPU, CUDA, or 'auto'. Models are never reused between fits.
+        input maps, nested survival adapters, and losses (modules or any
+        callable the predictor accepts). A device is CPU, CUDA, 'auto', or a
+        nonempty list of these; from a list, one is picked per fit and recorded.
+        Models are never reused between fits.
     datasets : sequence of str or None, optional
         Public dataset names; None or ['all'] selects the full available catalog.
     repeats : int, default=3
