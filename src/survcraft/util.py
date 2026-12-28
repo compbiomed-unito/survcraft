@@ -12,7 +12,8 @@ def get_subclasses_in_module(module, base_class, include_abstract=False):
     Parameters
     ----------
     module : module
-        Python module to inspect.
+        Python module or package to inspect; for a package, the classes
+        it exposes that are defined in its submodules.
     base_class : type
         Parent class to match; the parent itself is excluded.
     include_abstract : bool, default=False
@@ -25,13 +26,15 @@ def get_subclasses_in_module(module, base_class, include_abstract=False):
 
     Notes
     -----
-    Classes imported from another module are excluded, and so are abstract
+    Classes defined outside the module (or package) are excluded, and so are abstract
     classes unless include_abstract is True. Inherited stubs do not make a
     class abstract unless the Python ABC machinery marks it so.
     """
 
+    prefix = module.__name__ + "."
     for _, obj in inspect.getmembers(module, inspect.isclass):
-        if obj.__module__ == module.__name__ and issubclass(obj, base_class) and obj is not base_class:
+        local = obj.__module__ == module.__name__ or obj.__module__.startswith(prefix)
+        if local and issubclass(obj, base_class) and obj is not base_class:
             if include_abstract or not inspect.isabstract(obj):
                 yield obj
 
