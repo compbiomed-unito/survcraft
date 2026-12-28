@@ -2,18 +2,18 @@
 
 ## Three model components
 
-A {py:class}`survcraft.adapters.SurvivalPredictor` combines:
+A {py:class}`survcraft.estimators.SurvivalPredictor` combines:
 
-1. An input adapter that constructs a feature network and maps features to raw
+1. An input builder that constructs a feature network and maps features to raw
    distribution parameters.
-2. A survival adapter that constructs a distribution module and transforms raw
+2. A survival builder that constructs a distribution module and transforms raw
    parameters into the distribution's parameterization.
 3. A loss module that evaluates a scalar training objective using predictions
    and observed outcomes.
 
-Adapters configure and construct fresh PyTorch modules. The resulting assembled
+Builders configure and construct fresh PyTorch modules. The resulting assembled
 model becomes available as `model_` during initialization. Predictors require
-training before prediction; {py:class}`survcraft.adapters.SurvivalSimulator`
+training before prediction; {py:class}`survcraft.estimators.SurvivalSimulator`
 constructs a fixed model lazily and samples outcomes on a time grid.
 
 ## Features and outcomes
@@ -32,7 +32,7 @@ boolean tensors. Its `device` option defaults to CPU. Direct PyTorch callers
 must place model, losses, and data on compatible devices; the estimator does
 not automatically move loss modules to its device.
 
-The full contract is in {py:class}`survcraft.adapters.SurvivalEstimator`.
+The full contract is in {py:class}`survcraft.estimators.SurvivalEstimator`.
 
 ## Choose a distribution
 
@@ -49,9 +49,9 @@ summary, and a distribution may have an infinite expectation.
 
 ## Choose a training objective
 
-{py:class}`survcraft.loss_modules.FullLikelihoodLoss` uses density for observed
+{py:class}`survcraft.losses.FullLikelihoodLoss` uses density for observed
 events and survival probability for censored observations.
-{py:class}`survcraft.loss_modules.PartialLikelihoodLoss` uses risk rankings and
+{py:class}`survcraft.losses.PartialLikelihoodLoss` uses risk rankings and
 batch-local risk sets. Classification losses evaluate failure probabilities
 at selected times and omit uninformative censored pairs; they do not implement
 inverse-probability-of-censoring weighting.
@@ -59,7 +59,7 @@ inverse-probability-of-censoring weighting.
 Losses support addition and scalar multiplication:
 
 ```python
-from survcraft import loss_modules as lm
+from survcraft import losses as lm
 
 loss = lm.FullLikelihoodLoss() + 0.1 * lm.BrierLoss()
 ```
@@ -78,5 +78,5 @@ and return one value per sample. Higher risk indicates earlier events.
 
 The `params` mode returns a dictionary of transformed parameter arrays with
 shape `(n_samples, group_width)`. Estimator predictions return CPU NumPy arrays.
-See {py:meth}`survcraft.adapters.SurvivalEstimator.predict` and
-{py:class}`survcraft.survival_modules.BaseSurvivalModule` for details.
+See {py:meth}`survcraft.estimators.SurvivalEstimator.predict` and
+{py:class}`survcraft.survival.BaseSurvivalModule` for details.
