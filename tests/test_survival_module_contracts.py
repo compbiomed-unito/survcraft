@@ -457,7 +457,8 @@ def test_derived_modes_accept_per_sample_times_exactly_when_their_direct_inputs_
 
 
 def test_routes_choose_another_rule_of_the_table():
-    class Routed(sm.WeibullSurvivalModule):
+    # Exponential derives log_failure (Weibull implements it directly)
+    class Routed(sm.ExponentialSurvivalModule):
         routes = {"log_failure": ("failure",)}
 
     class Child(Routed):
@@ -465,13 +466,13 @@ def test_routes_choose_another_rule_of_the_table():
 
     assert "log_failure <- safe_log(failure)" in Routed.explain_derivations()
     assert Child._plans[True]["log_failure"].doc == "safe_log(failure)"
-    module, raw, times = Routed().double(), torch.randn(3, 2, dtype=torch.float64), VECTOR_TIMES.double()
+    module, raw, times = Routed().double(), torch.randn(3, 1, dtype=torch.float64), VECTOR_TIMES.double()
     torch.testing.assert_close(module("log_failure", raw, times), sm.safe_log(module("failure", raw, times)))
 
 
 def test_invalid_routes_raise_when_the_class_is_created():
     with pytest.raises(ValueError, match="no rule computes"):
-        class NoRule(sm.WeibullSurvivalModule):
+        class NoRule(sm.ExponentialSurvivalModule):
             routes = {"log_failure": ("density",)}
     with pytest.raises(ValueError, match="directly"):
         class Direct(sm.WeibullSurvivalModule):
@@ -483,14 +484,14 @@ def test_invalid_routes_raise_when_the_class_is_created():
 def test_derivation_methods_receive_their_inputs():
     seen = []
 
-    class Derived(sm.WeibullSurvivalModule):
+    class Derived(sm.ExponentialSurvivalModule):
         @sm.derivation("log_failure", inputs=("failure",))
         def _log_failure(self, failure):
             seen.append(tuple(failure.shape))
             return 2 * torch.log(failure)
 
     assert "log_failure <- _log_failure(failure)" in Derived.explain_derivations()
-    module, raw, times = Derived().double(), torch.randn(3, 2, dtype=torch.float64), VECTOR_TIMES.double()
+    module, raw, times = Derived().double(), torch.randn(3, 1, dtype=torch.float64), VECTOR_TIMES.double()
     torch.testing.assert_close(module("log_failure", raw, times), 2 * torch.log(module("failure", raw, times)))
     assert seen == [(3, len(times), 1)]  # per-cause inputs carry the unit cause axis
 
@@ -499,7 +500,7 @@ def test_invalid_derivations_raise():
     with pytest.raises(ValueError, match="cannot derive"):
         sm.derivation("log_failure", inputs=("log_failure",))
     with pytest.raises(ValueError, match="both a route and a derivation"):
-        class Both(sm.WeibullSurvivalModule):
+        class Both(sm.ExponentialSurvivalModule):
             routes = {"log_failure": ("failure",)}
 
             @sm.derivation("log_failure", inputs=("failure",))
