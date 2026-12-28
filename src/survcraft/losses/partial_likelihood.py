@@ -1,20 +1,11 @@
-r"""Composable scalar objectives for right-censored survival models.
-
-Notes
------
-Losses receive the model itself and request the prediction modes they
-need. See :class:`BaseSurvivalLoss` for tensor, device, and composition
-contracts. Classification objectives omit uninformative censored pairs;
-they do not implement inverse-probability-of-censoring weighting (IPCW).
-"""
+r"""Cox partial likelihood loss."""
 
 import torch
-from torch import Tensor
-from typing import Callable
-import abc
-import inspect
 
-from .numerics import safe_log  # re-exported: the floor of the default log modes
+from .base import BaseSurvivalLoss
+from .outcomes import _select_cause, check_survival_outcomes
+
+
 def _event_cause_log_hazards(model, x, event_times, event_codes, **kwargs):
     r"""Evaluate each sample's log hazard of the cause of each event, at its time.
 

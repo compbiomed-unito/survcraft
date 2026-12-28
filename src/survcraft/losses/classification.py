@@ -1,20 +1,15 @@
-r"""Composable scalar objectives for right-censored survival models.
+r"""Classification losses at evaluation times, the base of Brier and BCE."""
 
-Notes
------
-Losses receive the model itself and request the prediction modes they
-need. See :class:`BaseSurvivalLoss` for tensor, device, and composition
-contracts. Classification objectives omit uninformative censored pairs;
-they do not implement inverse-probability-of-censoring weighting (IPCW).
-"""
+import abc
+from typing import Callable
 
 import torch
 from torch import Tensor
-from typing import Callable
-import abc
-import inspect
 
-from .numerics import safe_log  # re-exported: the floor of the default log modes
+from .base import BaseSurvivalLoss
+from .outcomes import _select_cause, check_survival_outcomes
+
+
 def build_classification_targets(failure, pred_times, events, times):
     r"""Build predictions, informative masks and binary labels for classification.
 

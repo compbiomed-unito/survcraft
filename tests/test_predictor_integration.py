@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from survcraft import adapters as ad
-from survcraft import loss_modules as lm
+from survcraft import losses as lm
 from survcraft.util import get_loss_modules, get_input_adapters, get_survival_adapters
 
 

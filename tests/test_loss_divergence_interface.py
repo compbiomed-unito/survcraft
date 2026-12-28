@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad, loss_modules as lm, survival as sm
+from survcraft import adapters as ad, losses as lm, survival as sm
 
 
 @pytest.mark.parametrize("policy", ad.check_divergence_values)

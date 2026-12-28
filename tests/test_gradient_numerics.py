@@ -4,7 +4,8 @@ import math
 import pytest
 import torch
 
-from survcraft import adapters as ad, loss_modules as lm, survival as sm
+from survcraft import adapters as ad, losses as lm, survival as sm
+from survcraft.numerics import safe_log
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -94,7 +95,7 @@ def test_safe_log_floors_values_without_invalid_gradients(dtype):
     tiny = torch.finfo(dtype).tiny / 4  # subnormal
     probs = torch.tensor([0., -1., -float("inf"), tiny, 0.5, 2., float("inf"), float("nan")],
                          dtype=dtype, requires_grad=True)
-    actual = lm.safe_log(probs)
+    actual = safe_log(probs)
     floor = math.log(1e-12)
     expected = torch.tensor([floor, floor, floor, floor, math.log(0.5), math.log(2.),
                              float("inf"), float("nan")], dtype=dtype)
@@ -102,7 +103,7 @@ def test_safe_log_floors_values_without_invalid_gradients(dtype):
     actual[:6].sum().backward()
     torch.testing.assert_close(probs.grad[:6], torch.tensor([0., 0., 0., 0., 2., 0.5], dtype=dtype))
     # a registered float32 buffer as floor works for float64 values too
-    torch.testing.assert_close(lm.safe_log(probs.detach()[:1], torch.tensor(1e-12)), expected[:1])
+    torch.testing.assert_close(safe_log(probs.detach()[:1], torch.tensor(1e-12)), expected[:1])
 
 
 @pytest.mark.parametrize("gpu_mode", [False, True])

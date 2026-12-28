@@ -4,7 +4,7 @@ r"""Discovery, data preparation, and plotting support utilities.
 import numpy as np
 import torch
 import inspect
-from . import adapters, loss_modules
+from . import adapters, losses
 
 def get_subclasses_in_module(module, base_class, include_abstract=False):
     r"""Find locally defined subclasses of a supplied base class.
@@ -62,7 +62,7 @@ def get_survival_adapters(include_simulation=False):
     ]
 
 def get_loss_modules():
-    r"""List concrete survival loss classes defined in loss_modules.
+    r"""List concrete survival loss classes exposed by the losses package.
 
     Returns
     -------
@@ -73,7 +73,7 @@ def get_loss_modules():
     --------
     get_subclasses_in_module : Discovery rules.
     """
-    return get_subclasses_in_module(loss_modules, loss_modules.BaseSurvivalLoss)
+    return get_subclasses_in_module(losses, losses.BaseSurvivalLoss)
 
 def get_quantiles(x, n, drop_extremes=True):
     r"""Compute evenly spaced quantiles using the input backend.

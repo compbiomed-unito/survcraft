@@ -9,7 +9,7 @@ pytest.importorskip("anywidget")
 
 from survcraft import adapters as ad
 from survcraft import editor
-from survcraft import loss_modules as lm
+from survcraft import losses as lm
 from survcraft import util
 
 

@@ -2,7 +2,8 @@ import numpy as np
 import torch
 
 from survcraft import adapters as ad
-from survcraft import loss_modules as lm
+from survcraft import losses as lm
+from survcraft.losses.partial_likelihood import compute_partial_likelihood_iter, compute_partial_likelihood_vec, compute_partial_likelihood_vec_safe
 
 
 def test_linear_combination_loss_flattens_nested_losses():
@@ -29,15 +30,15 @@ def test_partial_likelihood_implementations(whas500_data):
     event = torch.tensor(whas500_data["y_test"]["event"].copy(), dtype=torch.bool)
     time = torch.tensor(whas500_data["y_test"]["time"].copy(), dtype=torch.float32)
 
-    slow = lm.compute_partial_likelihood_iter(predictor.model_, x, event, time)
-    vec = lm.compute_partial_likelihood_vec(
+    slow = compute_partial_likelihood_iter(predictor.model_, x, event, time)
+    vec = compute_partial_likelihood_vec(
         predictor.model_,
         x,
         event,
         time,
         epsilon=torch.tensor(1e-12),
     )
-    vec_safe = lm.compute_partial_likelihood_vec_safe(
+    vec_safe = compute_partial_likelihood_vec_safe(
         predictor.model_,
         x,
         event,

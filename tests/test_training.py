@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from survcraft import adapters as ad
-from survcraft.loss_modules import BaseSurvivalLoss
+from survcraft.losses import BaseSurvivalLoss
 
 
 class BufferedLoss(BaseSurvivalLoss):

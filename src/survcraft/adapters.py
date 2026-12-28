@@ -28,7 +28,8 @@ from .survival.proportional_hazard import ProportionalHazardSurvivalModule
 from .survival.step_exp import StepExpSurvivalModule
 from .survival.weibull import WeibullSurvivalModule
 from sklearn.base import BaseEstimator
-from . import loss_modules
+from .losses.base import BaseSurvivalLoss
+from .losses.brier import BrierLoss
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar, Literal, Mapping, TypeVar, cast
 from torch import Tensor
@@ -1095,7 +1096,7 @@ class SurvivalEstimator(BaseEstimator):
         Feature-map factory; the base estimator defaults to None.
     survival : BaseSurvivalAdapter, optional
         Distribution factory; the base estimator defaults to None.
-    loss : survcraft.loss_modules.BaseSurvivalLoss, optional
+    loss : survcraft.losses.BaseSurvivalLoss, optional
         Training objective; the base estimator defaults to None.
     device : str or sequence of str, default='cpu'
         PyTorch device or nonempty list of candidate devices. One candidate
@@ -1156,7 +1157,7 @@ class SurvivalEstimator(BaseEstimator):
     """
     input: Optional[BaseInputAdapter] = None
     survival: Optional[BaseSurvivalAdapter] = None
-    loss: Optional[loss_modules.BaseSurvivalLoss] = None
+    loss: Optional[BaseSurvivalLoss] = None
 
     device: Union[str, Sequence[str]] = "cpu"
     verbose: int = 0
@@ -1492,7 +1493,7 @@ class SurvivalPredictor(SurvivalEstimator):
     survival : BaseSurvivalAdapter, optional
         Distribution factory; defaults to a new ExponentialSurvivalAdapter.
         This adapter and its nested adapters must have simulation_only=False.
-    loss : survcraft.loss_modules.BaseSurvivalLoss, optional
+    loss : survcraft.losses.BaseSurvivalLoss, optional
         Training objective; defaults to a new BrierLoss. Custom callables must
         accept ``(model, x, event, time, *, check_divergence="raise")``.
     device : str or sequence of str, default='cpu'
@@ -1558,7 +1559,7 @@ class SurvivalPredictor(SurvivalEstimator):
     train_history_ : list of tuple
         Each recorded epoch contains a NumPy vector of usable batch losses
         and a dict of test loss values (Python floats) keyed by
-        :meth:`survcraft.loss_modules.BaseSurvivalLoss.history_key`: the class
+        :meth:`survcraft.losses.BaseSurvivalLoss.history_key`: the class
         name, followed by the non-default objective arguments if any (e.g.
         ``"FullLikelihoodLoss(censoring_alpha=0.5)"``). Reset when the model is rebuilt;
         populated only when history=True.
@@ -1568,7 +1569,7 @@ class SurvivalPredictor(SurvivalEstimator):
     Uses the shared :class:`SurvivalEstimator` contracts and all its
     inherited constructor options. For each usable batch :math:`B`, Adam
     minimizes :math:`L_B = L(M_\theta, X_B, e_B, t_B)`. The selected
-    :class:`survcraft.loss_modules.BaseSurvivalLoss` defines the objective
+    :class:`survcraft.losses.BaseSurvivalLoss` defines the objective
     and reduction. Risk sets and classification time grids use the current
     batch, so batch size can change the objective. Batches without observed
     events or with non-finite scalar losses are skipped; an epoch with no
@@ -1594,11 +1595,11 @@ class SurvivalPredictor(SurvivalEstimator):
 
     See Also
     --------
-    survcraft.loss_modules.BaseSurvivalLoss : Scalar objective contract and composition.
+    survcraft.losses.BaseSurvivalLoss : Scalar objective contract and composition.
     """
     input: BaseInputAdapter = field(default_factory=FeedForwardNetAdapter)
     survival: BaseSurvivalAdapter = field(default_factory=ExponentialSurvivalAdapter)
-    loss: loss_modules.BaseSurvivalLoss = field(default_factory=loss_modules.BrierLoss)
+    loss: BaseSurvivalLoss = field(default_factory=BrierLoss)
 
     batch_size: int = 256
     learning_rate: float = 0.005
@@ -1806,7 +1807,7 @@ class SurvivalPredictor(SurvivalEstimator):
         time: numpy.ndarray,
         warm_start: bool = False,
         test_data: Optional[tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]] = None,
-        test_losses: Optional[Sequence[loss_modules.BaseSurvivalLoss]] = None,
+        test_losses: Optional[Sequence[BaseSurvivalLoss]] = None,
     ) -> None:
         r"""Train with separate event and time vectors.
 
@@ -1825,7 +1826,7 @@ class SurvivalPredictor(SurvivalEstimator):
             option for this call; optimizer state is always recreated.
         test_data : tuple of numpy.ndarray, optional
             ``(X_test, event_test, time_test)`` for test-loss history.
-        test_losses : sequence of survcraft.loss_modules.BaseSurvivalLoss, optional
+        test_losses : sequence of survcraft.losses.BaseSurvivalLoss, optional
             Test objectives; defaults to the training loss. Recorded under
             their ``history_key()`` (class name plus non-default objective
             arguments; class name for custom callables), so only identically
@@ -2110,7 +2111,7 @@ class SurvivalSimulator(SurvivalEstimator):
         Feature-map factory; defaults to a new LinearFunctionInputAdapter.
     survival : BaseSurvivalAdapter, optional
         Distribution factory; defaults to a new ExponentialSurvivalAdapter.
-    loss : survcraft.loss_modules.BaseSurvivalLoss, optional
+    loss : survcraft.losses.BaseSurvivalLoss, optional
         Inherited option, unused by simulation; defaults to None.
     device : str or sequence of str, default='cpu'
         PyTorch device or nonempty list of candidate devices. One candidate

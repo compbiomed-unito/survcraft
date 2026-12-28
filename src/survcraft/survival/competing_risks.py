@@ -66,7 +66,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
     :math:`=\prod_k S_k`, ``hazard`` :math:`=h_k` (the cause-specific
     hazards), and ``density`` :math:`=h_kS=f_k\prod_{j\neq k}S_j` (the
     subdensities). Training with
-    :class:`survcraft.loss_modules.FullLikelihoodLoss` therefore never
+    :class:`survcraft.losses.FullLikelihoodLoss` therefore never
     integrates. ``log_survival`` :math:`=\sum_k\log S_k` and ``log_hazard``
     :math:`=\log h_k` are built from the log modes of the cause modules, so
     log-space formulas of those are used; ``log_density``

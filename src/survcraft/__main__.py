@@ -9,7 +9,7 @@ is implemented.
 
 from . import adapters
 from . import survival
-from . import loss_modules
+from . import losses
 from . import inputs
 import inspect
 
@@ -20,7 +20,7 @@ stuff = [
     ('Survival adapters', adapters, adapters.BaseSurvivalAdapter),
     ('Input modules', inputs, inputs.BaseInputModule),
     ('Survival modules', survival, survival.BaseSurvivalModule),
-    ('Loss modules', loss_modules, loss_modules.BaseSurvivalLoss),
+    ('Loss modules', losses, losses.BaseSurvivalLoss),
 ]
 
 print("List all objects")

@@ -32,7 +32,8 @@ import numpy
 import torch
 import traitlets
 
-from . import adapters, loss_modules, util
+from . import adapters, util
+from .losses.base import LinearCombinationLoss
 
 _NONE = type(None)
 
@@ -124,7 +125,7 @@ def _registry():
     registry.update({c.__name__: (c, "survival") for c in util.get_survival_adapters()})
     registry.update({
         c.__name__: (c, "loss") for c in util.get_loss_modules()
-        if c is not loss_modules.LinearCombinationLoss
+        if c is not LinearCombinationLoss
     })
     return registry
 
@@ -174,7 +175,7 @@ def catalog():
     Classes are discovered with :func:`survcraft.util.get_input_adapters`,
     :func:`survcraft.util.get_survival_adapters` and
     :func:`survcraft.util.get_loss_modules`; simulation-only adapters and
-    :class:`survcraft.loss_modules.LinearCombinationLoss` are left out.
+    :class:`survcraft.losses.LinearCombinationLoss` are left out.
     """
     entries = copy.deepcopy(_catalog())
     for name, entry in entries.items():
@@ -237,7 +238,7 @@ def _to_node(obj):
     for s in entry["slots"]:
         value = getattr(obj, s["name"])
         if s["accepts"] == "loss":
-            if isinstance(value, loss_modules.LinearCombinationLoss):
+            if isinstance(value, LinearCombinationLoss):
                 terms = zip(value.losses, value.coeffs.tolist())
             else:
                 terms = [(value, 1.0)]
@@ -382,7 +383,7 @@ def to_code(spec):
     """
     uses_torch = []
     body = _node_code(spec, uses_torch)
-    imports = ["from survcraft import adapters as ad", "from survcraft import loss_modules as lm"]
+    imports = ["from survcraft import adapters as ad", "from survcraft import losses as lm"]
     if uses_torch:
         imports.append("import torch")
     return "\n".join(imports) + "\n\nmodel = " + body + "\n"

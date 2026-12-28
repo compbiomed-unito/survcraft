@@ -1,20 +1,11 @@
-r"""Composable scalar objectives for right-censored survival models.
-
-Notes
------
-Losses receive the model itself and request the prediction modes they
-need. See :class:`BaseSurvivalLoss` for tensor, device, and composition
-contracts. Classification objectives omit uninformative censored pairs;
-they do not implement inverse-probability-of-censoring weighting (IPCW).
-"""
+r"""Squared error on expected event times."""
 
 import torch
-from torch import Tensor
-from typing import Callable
-import abc
-import inspect
 
-from .numerics import safe_log  # re-exported: the floor of the default log modes
+from .base import BaseSurvivalLoss
+from .outcomes import check_survival_outcomes
+
+
 def compute_squared_loss(expected_times, events, times):
     r"""Penalize observed time errors and early predictions under censoring.
 
@@ -51,6 +42,8 @@ def compute_squared_loss(expected_times, events, times):
         events, deltas < 0
     )  # false/zero only if there is censoring and predicted time is greater than
     return torch.mean(torch.square(deltas * weights))
+
+
 class SquaredLoss(BaseSurvivalLoss):
     r"""Regress expected event times with a one-sided censoring penalty.
 

@@ -3,7 +3,8 @@ import pytest
 import torch
 
 from survcraft import adapters as ad
-from survcraft import loss_modules as lm
+from survcraft import losses as lm
+from survcraft.losses.outcomes import _select_cause, check_survival_outcomes
 from survcraft import survival as sm
 from survcraft.survival.modes import CAUSE_MODES
 
@@ -185,10 +186,10 @@ def test_select_cause():
     x = torch.arange(24.).reshape(4, 2, 3)  # (n, T, K)
     codes = torch.tensor([0, 1, 3, 2])
     expected = torch.stack([x[0, :, 0], x[1, :, 0], x[2, :, 2], x[3, :, 1]])  # censored read cause 1
-    torch.testing.assert_close(lm._select_cause(x, codes), expected)
-    torch.testing.assert_close(lm._select_cause(x[:, 0], codes), expected[:, 0])
+    torch.testing.assert_close(_select_cause(x, codes), expected)
+    torch.testing.assert_close(_select_cause(x[:, 0], codes), expected[:, 0])
     # a single cause absorbs every code
-    torch.testing.assert_close(lm._select_cause(x[..., :1], codes), x[..., 0])
+    torch.testing.assert_close(_select_cause(x[..., :1], codes), x[..., 0])
 
 
 def torch_model(survival_module, n_features=3):
@@ -305,10 +306,10 @@ def test_check_survival_outcomes_returns_cause_codes():
     times = torch.rand(4)
     codes = torch.tensor([0, 2, 1, 0], dtype=torch.int32)
     flags = torch.tensor([False, True, True, False])
-    assert torch.equal(lm.check_survival_outcomes(codes, times), codes.long())
-    assert torch.equal(lm.check_survival_outcomes(flags, times), flags.long())
+    assert torch.equal(check_survival_outcomes(codes, times), codes.long())
+    assert torch.equal(check_survival_outcomes(flags, times), flags.long())
     with pytest.raises(TypeError):
-        lm.check_survival_outcomes(codes.float(), times)
+        check_survival_outcomes(codes.float(), times)
 
 
 @pytest.mark.parametrize("criterion", ["brier", "bce"])

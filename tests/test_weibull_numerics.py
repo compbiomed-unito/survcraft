@@ -5,7 +5,7 @@ import torch
 from survcraft import adapters as ad
 from survcraft import survival as sm
 from survcraft.numerics import log1mexp
-from survcraft.loss_modules import BCEBatchTimesLoss
+from survcraft.losses import BCEBatchTimesLoss
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

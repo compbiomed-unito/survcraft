@@ -1,20 +1,11 @@
-r"""Composable scalar objectives for right-censored survival models.
-
-Notes
------
-Losses receive the model itself and request the prediction modes they
-need. See :class:`BaseSurvivalLoss` for tensor, device, and composition
-contracts. Classification objectives omit uninformative censored pairs;
-they do not implement inverse-probability-of-censoring weighting (IPCW).
-"""
+r"""Binary cross-entropy loss at batch event times."""
 
 import torch
-from torch import Tensor
-from typing import Callable
-import abc
-import inspect
 
-from .numerics import safe_log  # re-exported: the floor of the default log modes
+from .classification import ClassificationBatchTimesLoss
+from .outcomes import _select_cause, check_survival_outcomes
+
+
 class BCEBatchTimesLoss(ClassificationBatchTimesLoss):
     r"""Compute binary cross entropy on a configurable batch grid.
 

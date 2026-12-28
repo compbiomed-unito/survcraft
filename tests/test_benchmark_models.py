@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad, loss_modules as lm
+from survcraft import adapters as ad, losses as lm
 
 
 spec = importlib.util.spec_from_file_location(

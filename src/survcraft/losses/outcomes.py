@@ -1,20 +1,8 @@
-r"""Composable scalar objectives for right-censored survival models.
-
-Notes
------
-Losses receive the model itself and request the prediction modes they
-need. See :class:`BaseSurvivalLoss` for tensor, device, and composition
-contracts. Classification objectives omit uninformative censored pairs;
-they do not implement inverse-probability-of-censoring weighting (IPCW).
-"""
+r"""Outcome validation and cause selection shared by the losses."""
 
 import torch
-from torch import Tensor
-from typing import Callable
-import abc
-import inspect
 
-from .numerics import safe_log  # re-exported: the floor of the default log modes
+
 def check_survival_outcomes(events, times):
     r"""Check event dtype and outcome shapes, returning integer cause codes.
 

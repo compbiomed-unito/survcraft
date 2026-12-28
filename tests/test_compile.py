@@ -4,7 +4,7 @@ import pytest
 import torch
 from sklearn.base import clone
 
-from survcraft import adapters as ad, loss_modules as lm
+from survcraft import adapters as ad, losses as lm
 
 
 @pytest.mark.parametrize("loss_type", [lm.FullLikelihoodLoss, lm.BCEBatchTimesLoss, lm.BrierBatchTimesLoss])
