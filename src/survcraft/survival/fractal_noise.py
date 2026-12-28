@@ -4400,23 +4400,3 @@ class FractalNoiseSurvivalModule(BaseSurvivalModule):
         return self._interp(params, times, self.density_distr_, left=0.0, right=0.0)
 
 
-_BASE_SURVIVAL_MODULES = {
-    m.__name__: m
-    for m in [
-        ExponentialSurvivalModule,
-        WeibullSurvivalModule,
-        LogNormalSurvivalModule,
-        LevySurvivalModule,
-        InverseGaussianSurvivalModule,
-        StepExpSurvivalModule,
-    ]
-}
-_COMPOSITE_SURVIVAL_MODULES = {
-    m.__name__: m
-    for m in [
-        ProportionalHazardSurvivalModule,
-        AcceleratedFailureTimeSurvivalModule,
-        MixtureSurvivalModule,
-        CompetingRisksSurvivalModule,
-    ]
-}
