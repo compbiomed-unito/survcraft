@@ -1,9 +1,18 @@
 import numpy as np
 import torch
 
-from survcraft import adapters as ad
+from survcraft.builders import (
+    AcceleratedFailureTimeSurvivalAdapter,
+    ExponentialSurvivalAdapter,
+    FeedForwardNetAdapter,
+)
+from survcraft.estimators import SurvivalPredictor
 from survcraft import losses as lm
-from survcraft.losses.partial_likelihood import compute_partial_likelihood_iter, compute_partial_likelihood_vec, compute_partial_likelihood_vec_safe
+from survcraft.losses.partial_likelihood import (
+    compute_partial_likelihood_iter,
+    compute_partial_likelihood_vec,
+    compute_partial_likelihood_vec_safe,
+)
 
 
 def test_linear_combination_loss_flattens_nested_losses():
@@ -19,7 +28,7 @@ def test_linear_combination_loss_flattens_nested_losses():
 
 
 def test_partial_likelihood_implementations(whas500_data):
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         epochs=5,
         batch_size=64,
         verbose=0,
@@ -50,10 +59,10 @@ def test_partial_likelihood_implementations(whas500_data):
 
 
 def test_squared_loss_supports_aft_predictor(whas500_data):
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[16]),
-        survival=ad.AcceleratedFailureTimeSurvivalAdapter(
-            baseline=ad.ExponentialSurvivalAdapter()
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[16]),
+        survival=AcceleratedFailureTimeSurvivalAdapter(
+            baseline=ExponentialSurvivalAdapter()
         ),
         loss=lm.SquaredLoss(),
         epochs=2,

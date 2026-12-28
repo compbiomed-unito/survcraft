@@ -2,7 +2,15 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad
+from survcraft.builders import (
+    CompetingRisksSurvivalAdapter,
+    ExponentialSurvivalAdapter,
+    FeedForwardNetAdapter,
+    StepExpSurvivalAdapter,
+    WeibullSurvivalAdapter,
+)
+from survcraft.estimators import SurvivalPredictor, SurvivalSimulator
+from survcraft.model import TorchModel
 from survcraft import losses as lm
 from survcraft.losses.outcomes import _select_cause, check_survival_outcomes
 from survcraft import survival as sm
@@ -193,7 +201,7 @@ def test_select_cause():
 
 
 def torch_model(survival_module, n_features=3):
-    return ad.TorchModel(torch.nn.Linear(n_features, survival_module.get_param_number()), survival_module)
+    return TorchModel(torch.nn.Linear(n_features, survival_module.get_param_number()), survival_module)
 
 
 @pytest.mark.parametrize("gpu_mode", [False, True])
@@ -256,10 +264,10 @@ def test_predictor_rejects_codes_beyond_causes():
     rng = np.random.default_rng(1)
     X = rng.normal(size=(40, 2)).astype(np.float32)
     time = rng.exponential(size=40)
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[4]),
-        survival=ad.CompetingRisksSurvivalAdapter(
-            cause_modules=[ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()]
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[4]),
+        survival=CompetingRisksSurvivalAdapter(
+            cause_modules=[ExponentialSurvivalAdapter(), ExponentialSurvivalAdapter()]
         ),
         loss=lm.FullLikelihoodLoss(),
         epochs=1,
@@ -484,9 +492,9 @@ def test_predictor_collapses_codes_for_single_cause_models():
     rng = np.random.default_rng(2)
     X = rng.normal(size=(40, 2)).astype(np.float32)
     event, time = rng.integers(0, 3, size=40), rng.exponential(size=40)
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[4]),
-        survival=ad.WeibullSurvivalAdapter(),
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[4]),
+        survival=WeibullSurvivalAdapter(),
         loss=lm.FullLikelihoodLoss() + lm.BrierLoss(),
         epochs=1,
     )
@@ -510,10 +518,10 @@ def test_history_keeps_losses_with_different_arguments():
     X = rng.normal(size=(60, 2)).astype(np.float32)
     event, time = rng.integers(0, 3, size=60), rng.exponential(size=60)
     test_losses = [lm.BrierLoss(), lm.BrierBatchTimesLoss(max_times=5), lm.FullLikelihoodLoss(0.5)]
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[4]),
-        survival=ad.CompetingRisksSurvivalAdapter(
-            cause_modules=[ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()]
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[4]),
+        survival=CompetingRisksSurvivalAdapter(
+            cause_modules=[ExponentialSurvivalAdapter(), ExponentialSurvivalAdapter()]
         ),
         loss=lm.FullLikelihoodLoss(),
         epochs=2,
@@ -536,14 +544,14 @@ def test_adapter_builds_cause_modules_from_their_own_cause():
     rng = np.random.default_rng(0)
     time = rng.exponential(size=200)
     event = rng.integers(0, 3, size=200)
-    module = ad.CompetingRisksSurvivalAdapter(
-        cause_modules=[ad.StepExpSurvivalAdapter(breaks=4), ad.StepExpSurvivalAdapter(breaks=4)],
+    module = CompetingRisksSurvivalAdapter(
+        cause_modules=[StepExpSurvivalAdapter(breaks=4), StepExpSurvivalAdapter(breaks=4)],
         time_grid=20,
     ).get_module(event, time)
 
     assert module.n_causes == 2
     for k, cause_module in enumerate(module.cause_modules.values()):
-        expected = ad.StepExpSurvivalAdapter(breaks=4).get_module(event == k + 1, time)
+        expected = StepExpSurvivalAdapter(breaks=4).get_module(event == k + 1, time)
         torch.testing.assert_close(cause_module._get_time_breaks()[0], expected._get_time_breaks()[0])
     assert module.time_grid[0] == 0 and module.time_grid[-1] == pytest.approx(time.max())
 
@@ -551,21 +559,21 @@ def test_adapter_builds_cause_modules_from_their_own_cause():
 def test_adapter_validation():
     time = np.ones(4)
     with pytest.raises(ValueError, match="cause modules are defined"):
-        ad.CompetingRisksSurvivalAdapter().get_module(np.array([0, 1, 2, 3]), time)
+        CompetingRisksSurvivalAdapter().get_module(np.array([0, 1, 2, 3]), time)
     with pytest.raises(ValueError, match="at least two"):
-        ad.CompetingRisksSurvivalAdapter(cause_modules=[ad.WeibullSurvivalAdapter()]).get_module(None, None)
+        CompetingRisksSurvivalAdapter(cause_modules=[WeibullSurvivalAdapter()]).get_module(None, None)
     with pytest.raises(ValueError, match="nonnegative integer"):
-        ad.WeibullSurvivalAdapter().get_module(np.array([0, -1, 1, 0]), time)
+        WeibullSurvivalAdapter().get_module(np.array([0, -1, 1, 0]), time)
     # without outcomes, or with time_grid=None, the module builds its grid at each call
-    assert ad.CompetingRisksSurvivalAdapter(time_grid=5).get_module(None, None).time_grid is None
-    assert ad.CompetingRisksSurvivalAdapter(time_grid=None).get_module(np.array([0, 1, 2, 0]), time).time_grid is None
+    assert CompetingRisksSurvivalAdapter(time_grid=5).get_module(None, None).time_grid is None
+    assert CompetingRisksSurvivalAdapter(time_grid=None).get_module(np.array([0, 1, 2, 0]), time).time_grid is None
 
 
 def test_predict_drops_the_unit_cause_axis_of_single_risk_models():
     X = np.zeros((5, 2), dtype=np.float32)
     times = np.array([0.5, 1.0, 2.0], dtype=np.float32)
-    single = ad.SurvivalSimulator(survival=ad.WeibullSurvivalAdapter())
-    competing = ad.SurvivalSimulator(survival=ad.CompetingRisksSurvivalAdapter())
+    single = SurvivalSimulator(survival=WeibullSurvivalAdapter())
+    competing = SurvivalSimulator(survival=CompetingRisksSurvivalAdapter())
     for mode in ["failure", "density", "hazard", "survival"]:
         assert single.predict(mode, X, times).shape == (5, 3)
         assert single.predict(mode, X, times[0]).shape == (5,)
@@ -584,10 +592,10 @@ def test_predictor_fits_competing_risks_targets():
     event = np.where(time == 3.0, 0, np.where(t1 < t2, 1, 2))
     y = np.array(list(zip(event, time)), dtype=[("event", "i8"), ("time", "f8")])
 
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[8]),
-        survival=ad.CompetingRisksSurvivalAdapter(
-            cause_modules=[ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()]
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[8]),
+        survival=CompetingRisksSurvivalAdapter(
+            cause_modules=[ExponentialSurvivalAdapter(), ExponentialSurvivalAdapter()]
         ),
         loss=lm.FullLikelihoodLoss(),
         epochs=60,

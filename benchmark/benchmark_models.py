@@ -33,7 +33,9 @@ from sksurv.linear_model import CoxPHSurvivalAnalysis
 from sksurv.metrics import integrated_brier_score
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from survcraft import adapters as ad
+import survcraft
+from survcraft.builders import FeedForwardNetAdapter, WeibullSurvivalAdapter
+from survcraft.estimators import SurvivalPredictor
 from survcraft.datasets import list_datasets, load_dataset
 from survcraft.util import get_loss_modules, get_survival_adapters
 
@@ -342,9 +344,9 @@ def _fit_case(factory, data, base, seed, scorer, warmup_epochs=0):
         try:
             _seed(seed)
             model = factory()
-            if not isinstance(model, (ad.SurvivalPredictor, CoxPHSurvivalAnalysis)):
+            if not isinstance(model, (SurvivalPredictor, CoxPHSurvivalAnalysis)):
                 raise TypeError("A model factory must return a SurvivalPredictor")
-            if isinstance(model, ad.SurvivalPredictor):
+            if isinstance(model, SurvivalPredictor):
                 model.device = _resolve_device(model.device)
                 options = model.get_params(deep=False)
                 row.update(device=model.device, options=options,
@@ -379,7 +381,7 @@ def _fit_case(factory, data, base, seed, scorer, warmup_epochs=0):
             _synchronize(device)
             row["fit_seconds"] = time.perf_counter() - started
             stage = "parameters"
-            if isinstance(model, ad.SurvivalPredictor):
+            if isinstance(model, SurvivalPredictor):
                 if not all(torch.isfinite(p).all().item() for p in model.model_.parameters()):
                     raise ValueError("Nonfinite fitted parameters")
             elif not np.isfinite(model.coef_).all():
@@ -484,8 +486,8 @@ def run_benchmark(models, datasets=None, *, repeats=3, warmup_epochs=1,
 
     Examples
     --------
-    >>> models = {"custom": lambda: ad.SurvivalPredictor(
-    ...     survival=ad.WeibullSurvivalAdapter(), epochs=2, device="cpu")}
+    >>> models = {"custom": lambda: SurvivalPredictor(
+    ...     survival=WeibullSurvivalAdapter(), epochs=2, device="cpu")}
     >>> rows = run_benchmark(models, ["sksurv:whas500"], repeats=1,
     ...                      warmup_epochs=0, output="/tmp/custom-models.csv")
     """
@@ -509,7 +511,7 @@ def run_benchmark(models, datasets=None, *, repeats=3, warmup_epochs=1,
                          min_train_samples=min_train_samples, max_train_samples=max_train_samples,
                          filter_small_datasets=filter_small_datasets),
         "caller": run_metadata, "python": platform.python_version(),
-        "torch": torch.__version__, "numpy": np.__version__, "package": ad.__file__,
+        "torch": torch.__version__, "numpy": np.__version__, "package": survcraft.__file__,
         "platform": platform.platform(), "threads": torch.get_num_threads(),
         "cuda_build": torch.version.cuda,
         "gpus": ([torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
@@ -645,8 +647,8 @@ def _select(names, classes, kind):
 
 
 def _make_predictor(survival, loss, batch_size, epochs, device, early_stopping=False):
-    return ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[32, 32]),
+    return SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[32, 32]),
         survival=survival(), loss=loss(), batch_size=batch_size,
         epochs=epochs, device=device, early_stopping=early_stopping,
     )

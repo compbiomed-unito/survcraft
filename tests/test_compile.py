@@ -4,7 +4,9 @@ import pytest
 import torch
 from sklearn.base import clone
 
-from survcraft import adapters as ad, losses as lm
+from survcraft.estimators import SurvivalPredictor
+from survcraft.model import TorchModel
+from survcraft import losses as lm
 
 
 @pytest.mark.parametrize("loss_type", [lm.FullLikelihoodLoss, lm.BCEBatchTimesLoss, lm.BrierBatchTimesLoss])
@@ -18,7 +20,7 @@ def test_compiled_training_matches_eager(loss_type):
     for enabled in [False, True]:
         torch.manual_seed(42)
         np.random.seed(42)
-        predictor = ad.SurvivalPredictor(
+        predictor = SurvivalPredictor(
             loss=loss_type(gpu_mode=True), epochs=3, batch_size=8,
             early_stopping=True, validation_ratio=.2,
             check_divergence="no", compile=enabled,
@@ -26,7 +28,7 @@ def test_compiled_training_matches_eager(loss_type):
         predictor.train(X, event, times)
         predictors.append(predictor)
     eager, compiled = predictors
-    assert isinstance(compiled.model_, ad.TorchModel)
+    assert isinstance(compiled.model_, TorchModel)
     assert clone(compiled).compile is True
     assert clone(compiled).compile_kwargs == {"backend": "aot_eager"}
     assert eager.model_.state_dict().keys() == compiled.model_.state_dict().keys()
@@ -49,7 +51,7 @@ def test_compile_options_and_training_boundary(monkeypatch):
         return wrapped
 
     monkeypatch.setattr(torch, "compile", compile_loss)
-    predictor = ad.SurvivalPredictor(epochs=1, batch_size=4,
+    predictor = SurvivalPredictor(epochs=1, batch_size=4,
                                     check_divergence="no", compile=True,
                                     early_stopping=True, validation_ratio=.2)
     X = np.ones((12, 2), dtype="float32")
@@ -71,7 +73,7 @@ def test_compile_options_and_training_boundary(monkeypatch):
 
 
 def test_compile_defaults_are_independent():
-    first, second = ad.SurvivalPredictor(), ad.SurvivalPredictor()
+    first, second = SurvivalPredictor(), SurvivalPredictor()
     assert first.compile is False
     first.compile_kwargs["dynamic"] = True
     assert second.compile_kwargs == {"mode": "reduce-overhead"}

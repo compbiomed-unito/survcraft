@@ -7,7 +7,7 @@ them abstract. Discovery does not verify that every prediction mode
 is implemented.
 """
 
-from . import adapters
+from . import builders
 from . import survival
 from . import losses
 from . import inputs
@@ -16,8 +16,8 @@ import inspect
 from .util import get_subclasses_in_module
 
 stuff = [
-    ('Input adapters', adapters, adapters.BaseInputAdapter),
-    ('Survival adapters', adapters, adapters.BaseSurvivalAdapter),
+    ('Input adapters', builders, builders.BaseInputAdapter),
+    ('Survival adapters', builders, builders.BaseSurvivalAdapter),
     ('Input modules', inputs, inputs.BaseInputModule),
     ('Survival modules', survival, survival.BaseSurvivalModule),
     ('Loss modules', losses, losses.BaseSurvivalLoss),

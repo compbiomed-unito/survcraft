@@ -69,7 +69,7 @@ class SquaredLoss(BaseSurvivalLoss):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-            contract of survcraft.adapters.TorchModel.
+            contract of survcraft.model.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
         events : torch.Tensor of bool or int, shape (n_samples,)

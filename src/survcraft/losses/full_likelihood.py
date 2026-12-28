@@ -17,7 +17,7 @@ def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence
     model : callable
         ``model(mode, x, times, *, check_divergence)`` accepting per-sample
         times of shape (n, 1) and returning (n, 1) or (n, 1, K), as
-        :class:`survcraft.adapters.TorchModel` does.
+        :class:`survcraft.model.TorchModel` does.
     mode : str
         Prediction mode, e.g. ``"survival"`` or ``"hazard"``.
     x : torch.Tensor, shape (n, n_features)
@@ -167,7 +167,7 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
     code, and the likelihood is the usual :math:`e_i\log f_i+\alpha(1-e_i)\log S_i`,
     with :math:`\log f=\log h+\log S`. For K > 1 the codes must not exceed K; to avoid a
     per-batch device-to-host readback this is not checked here but once by
-    :meth:`survcraft.adapters.SurvivalPredictor.train`.
+    :meth:`survcraft.estimators.SurvivalPredictor.train`.
 
     Both paths evaluate each sample only at its own time, through per-sample
     times (:func:`_evaluate_at_paired_times`): O(n) work for modules that
@@ -204,7 +204,7 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")``
-            following the prediction contract of survcraft.adapters.TorchModel,
+            following the prediction contract of survcraft.model.TorchModel,
             supporting ``survival`` and ``hazard``.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.

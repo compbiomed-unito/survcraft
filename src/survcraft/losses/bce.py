@@ -67,7 +67,7 @@ class BCEBatchTimesLoss(ClassificationBatchTimesLoss):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")``
-            following the prediction contract of survcraft.adapters.TorchModel,
+            following the prediction contract of survcraft.model.TorchModel,
             supporting the ``log_failure`` and ``log_survival`` modes.
         x, events, times, check_divergence
             See :meth:`ClassificationLoss.forward`.

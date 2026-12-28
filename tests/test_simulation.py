@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from survcraft import adapters as ad
+from survcraft.estimators import SurvivalSimulator
 
 
 @pytest.mark.parametrize(
@@ -30,7 +30,7 @@ from survcraft import adapters as ad
     ],
 )
 def test_invalid_grid_is_rejected_before_model_initialization(times, message):
-    simulator = ad.SurvivalSimulator()
+    simulator = SurvivalSimulator()
     with pytest.raises(ValueError, match=message):
         simulator.simulate(np.zeros((2, 1), dtype=np.float32), times)
     assert not hasattr(simulator, "model_")
@@ -38,7 +38,7 @@ def test_invalid_grid_is_rejected_before_model_initialization(times, message):
 
 @pytest.mark.parametrize("grid", [[0, 1, 3], (0.0, 1.0, 3.0), np.array([0, 1, 3])])
 def test_sampling_uses_interval_probabilities_midpoints_and_final_censoring(grid, monkeypatch):
-    simulator = ad.SurvivalSimulator()
+    simulator = SurvivalSimulator()
     X = np.zeros((128, 1), dtype=np.float32)
 
     def predict(mode, features, times):
@@ -61,7 +61,7 @@ def test_sampling_uses_interval_probabilities_midpoints_and_final_censoring(grid
 
 @pytest.mark.parametrize("grid", [[0, 2], [0, 2e38, 3e38]])
 def test_certain_events_and_censoring_with_minimal_and_large_grids(grid, monkeypatch):
-    simulator = ad.SurvivalSimulator()
+    simulator = SurvivalSimulator()
     X = np.zeros((2, 1), dtype=np.float32)
     failure = np.zeros((2, len(grid)), dtype=np.float32)
     failure[0, -1] = 1
@@ -76,7 +76,7 @@ def test_certain_events_and_censoring_with_minimal_and_large_grids(grid, monkeyp
 
 
 def test_default_simulator_includes_early_events_and_tail_censoring():
-    simulator = ad.SurvivalSimulator()
+    simulator = SurvivalSimulator()
     X = np.zeros((10000, 1), dtype=np.float32)
     grid = np.array([0, 1, 3], dtype=np.float32)
     failure = simulator.predict("failure", X[:1], grid)[0]

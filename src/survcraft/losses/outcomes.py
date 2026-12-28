@@ -32,7 +32,7 @@ def check_survival_outcomes(events, times):
     nonempty input, device compatibility, or that codes do not exceed the
     number of model causes: those checks need a device-to-host readback and
     are performed once on the CPU by the adapters
-    (:meth:`survcraft.adapters.SurvivalPredictor.train`). Callers must satisfy
+    (:meth:`survcraft.estimators.SurvivalPredictor.train`). Callers must satisfy
     the full loss contract.
     """
     if events.dtype is not torch.bool and (events.is_floating_point() or events.is_complex()):

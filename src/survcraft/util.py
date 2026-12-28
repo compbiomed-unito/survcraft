@@ -4,7 +4,7 @@ r"""Discovery, data preparation, and plotting support utilities.
 import numpy as np
 import torch
 import inspect
-from . import adapters, losses
+from . import builders, losses
 
 def get_subclasses_in_module(module, base_class, include_abstract=False):
     r"""Find locally defined subclasses of a supplied base class.
@@ -40,7 +40,7 @@ def get_subclasses_in_module(module, base_class, include_abstract=False):
 
 def get_input_adapters(include_simulation=False):
     return [
-        ia for ia in get_subclasses_in_module(adapters, adapters.BaseInputAdapter)
+        ia for ia in get_subclasses_in_module(builders, builders.BaseInputAdapter)
         if include_simulation or not ia.simulation_only
     ]
 
@@ -57,7 +57,7 @@ def get_survival_adapters(include_simulation=False):
     get_subclasses_in_module : Discovery rules.
     """
     return [
-        sa for sa in get_subclasses_in_module(adapters, adapters.BaseSurvivalAdapter)
+        sa for sa in get_subclasses_in_module(builders, builders.BaseSurvivalAdapter)
         if include_simulation or not sa.simulation_only
     ]
 

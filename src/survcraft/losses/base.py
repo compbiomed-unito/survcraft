@@ -37,7 +37,7 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
     ``(n_samples,)``. Times must be finite and nonnegative. Events are
     boolean indicators (True for an observed event, False for right
     censoring) or integer cause codes (0 for right censoring, k >= 1 for
-    cause k). The model implements :class:`survcraft.adapters.TorchModel`
+    cause k). The model implements :class:`survcraft.model.TorchModel`
     prediction modes, following the
     :class:`survcraft.survival.BaseSurvivalModule` contract: shared
     time vectors give ``(n_samples, n_times, n_causes)`` for failure,
@@ -68,7 +68,7 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
 
     See Also
     --------
-    survcraft.adapters.SurvivalPredictor : Mini-batch optimization.
+    survcraft.estimators.SurvivalPredictor : Mini-batch optimization.
     """
     # Constructor arguments that change the value of the objective, each stored
     # in the attribute of the same name. Implementation choices such as
@@ -120,7 +120,7 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-            contract of survcraft.adapters.TorchModel.
+            contract of survcraft.model.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
         event : torch.Tensor of bool or int, shape (n_samples,)
@@ -219,7 +219,7 @@ class LinearCombinationLoss(BaseSurvivalLoss):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-            contract of survcraft.adapters.TorchModel.
+            contract of survcraft.model.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
         event : torch.Tensor of bool, shape (n_samples,)

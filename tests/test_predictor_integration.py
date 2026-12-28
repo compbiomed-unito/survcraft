@@ -2,14 +2,25 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad
+from survcraft.builders import (
+    AcceleratedFailureTimeSurvivalAdapter,
+    CompetingRisksSurvivalAdapter,
+    ExponentialSurvivalAdapter,
+    FeedForwardNetAdapter,
+    LevySurvivalAdapter,
+    MixtureSurvivalAdapter,
+    ProportionalHazardSurvivalAdapter,
+    StepExpSurvivalAdapter,
+    WeibullSurvivalAdapter,
+)
+from survcraft.estimators import SurvivalPredictor
 from survcraft import losses as lm
 from survcraft.util import get_loss_modules, get_input_adapters, get_survival_adapters
 
 
 def build_predictor(survival, loss):
-    return ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[16]),
+    return SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[16]),
         survival=survival,
         loss=loss,
         epochs=4,
@@ -21,7 +32,7 @@ def build_predictor(survival, loss):
 
 def test_predictor_fit_and_predict_core_modes_on_reference_data(whas500_data):
     predictor = build_predictor(
-        survival=ad.StepExpSurvivalAdapter(breaks=8),
+        survival=StepExpSurvivalAdapter(breaks=8),
         loss=lm.BrierLoss(),
     )
     predictor.fit(whas500_data["X_train"], whas500_data["y_train"])
@@ -44,7 +55,7 @@ def test_simulated_targets_can_roundtrip_through_predictor(simulated_dataset):
     assert (~y["event"]).any()
 
     predictor = build_predictor(
-        survival=ad.WeibullSurvivalAdapter(),
+        survival=WeibullSurvivalAdapter(),
         loss=lm.BrierLoss(),
     )
     predictor.fit(X, y)
@@ -59,24 +70,24 @@ def module_id(module_cls):
 
 
 def build_discovered_input(input_cls):
-    if input_cls is ad.FeedForwardNetAdapter:
+    if input_cls is FeedForwardNetAdapter:
         return input_cls(hidden_sizes=[4])
     return input_cls()
 
 
 def build_discovered_survival(survival_cls):
-    if survival_cls is ad.ProportionalHazardSurvivalAdapter:
-        return survival_cls(baseline=ad.ExponentialSurvivalAdapter())
-    if survival_cls is ad.AcceleratedFailureTimeSurvivalAdapter:
-        return survival_cls(baseline=ad.ExponentialSurvivalAdapter())
-    if survival_cls is ad.MixtureSurvivalAdapter:
+    if survival_cls is ProportionalHazardSurvivalAdapter:
+        return survival_cls(baseline=ExponentialSurvivalAdapter())
+    if survival_cls is AcceleratedFailureTimeSurvivalAdapter:
+        return survival_cls(baseline=ExponentialSurvivalAdapter())
+    if survival_cls is MixtureSurvivalAdapter:
         return survival_cls(
             baselines=[
-                ad.ExponentialSurvivalAdapter(),
-                ad.WeibullSurvivalAdapter(),
+                ExponentialSurvivalAdapter(),
+                WeibullSurvivalAdapter(),
             ]
         )
-    if survival_cls is ad.StepExpSurvivalAdapter:
+    if survival_cls is StepExpSurvivalAdapter:
         return survival_cls(breaks=3)
     return survival_cls()
 
@@ -94,9 +105,9 @@ def build_discovered_loss(loss_cls):
 
 
 EXPECTED_INCOMPATIBLE_COMBINATIONS = {
-    (ad.LevySurvivalAdapter, lm.SquaredLoss),
-    (ad.ProportionalHazardSurvivalAdapter, lm.SquaredLoss),
-    (ad.CompetingRisksSurvivalAdapter, lm.SquaredLoss),
+    (LevySurvivalAdapter, lm.SquaredLoss),
+    (ProportionalHazardSurvivalAdapter, lm.SquaredLoss),
+    (CompetingRisksSurvivalAdapter, lm.SquaredLoss),
 }
 
 
@@ -113,7 +124,7 @@ def test_predictor_fit_and_predict_with_all_discovered_trainable_modules(
         pytest.xfail(f"{survival_cls.__name__} does not implement expected_time")
 
     X, y, times = simulated_dataset
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         input=build_discovered_input(input_cls),
         survival=build_discovered_survival(survival_cls),
         loss=build_discovered_loss(loss_cls),

@@ -1,47 +1,35 @@
-r"""Scikit-learn estimators and factories for composable survival models.
+r"""Builders: scikit-learn-style factories for input and survival modules.
 
 Notes
 -----
-Adapters build fresh PyTorch modules from estimator parameters. See
-:class:`SurvivalEstimator` for data, prediction, device, and fitted-state
-contracts; :class:`SurvivalPredictor` trains models and
-:class:`SurvivalSimulator` samples from fixed models.
+A builder holds constructor options and creates a fresh PyTorch module for
+each fit. Input builders map feature counts to :mod:`survcraft.inputs`
+modules; survival builders may preprocess observed outcomes before
+constructing :mod:`survcraft.survival` modules.
 """
 
-from __future__ import annotations
+from .inputs import BaseInputAdapter, FeedForwardNetAdapter, LinearFunctionInputAdapter
+from .survival import (
+    AcceleratedFailureTimeSurvivalAdapter,
+    BaseSurvivalAdapter,
+    CompetingRisksSurvivalAdapter,
+    DerivedSurvivalAdapter,
+    ExponentialSurvivalAdapter,
+    FractalNoiseSurvivalAdapter,
+    InverseGaussianSurvivalAdapter,
+    LevySurvivalAdapter,
+    LogNormalSurvivalAdapter,
+    MixtureSurvivalAdapter,
+    ProportionalHazardSurvivalAdapter,
+    StepExpSurvivalAdapter,
+    WeibullSurvivalAdapter,
+)
 
-from abc import ABC, abstractmethod
-
-from .inputs.feed_forward import FeedForwardNet
-from .inputs.linear_function import LinearFunctionInputModule
-from .survival.accelerated_failure_time import AcceleratedFailureTimeSurvivalModule
-from .survival.base import BaseSurvivalModule
-from .survival.competing_risks import CompetingRisksSurvivalModule
-from .survival.exponential import ExponentialSurvivalModule
-from .survival.fractal_noise import FractalNoiseSurvivalModule
-from .survival.inverse_gaussian import InverseGaussianSurvivalModule
-from .survival.levy import LevySurvivalModule
-from .survival.log_normal import LogNormalSurvivalModule
-from .survival.mixture import MixtureSurvivalModule
-from .survival.modes import CAUSE_MODES, JOINT_OUTPUTS
-from .survival.proportional_hazard import ProportionalHazardSurvivalModule
-from .survival.step_exp import StepExpSurvivalModule
-from .survival.weibull import WeibullSurvivalModule
-from sklearn.base import BaseEstimator
-from .losses.base import BaseSurvivalLoss
-from .losses.brier import BrierLoss
-from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Literal, Mapping, TypeVar, cast
-from torch import Tensor
-from torch.nn import Module
-from typing import Union, Optional, Sequence
-from numpy.typing import ArrayLike
-from sklearn.model_selection import train_test_split
-import copy
-import numpy
-import torch
-import random
-import warnings
-import math
-import functools
-
+__all__ = [
+    "BaseInputAdapter", "LinearFunctionInputAdapter", "FeedForwardNetAdapter",
+    "BaseSurvivalAdapter", "DerivedSurvivalAdapter",
+    "ExponentialSurvivalAdapter", "WeibullSurvivalAdapter", "LogNormalSurvivalAdapter",
+    "LevySurvivalAdapter", "InverseGaussianSurvivalAdapter", "StepExpSurvivalAdapter",
+    "ProportionalHazardSurvivalAdapter", "AcceleratedFailureTimeSurvivalAdapter",
+    "MixtureSurvivalAdapter", "CompetingRisksSurvivalAdapter", "FractalNoiseSurvivalAdapter",
+]

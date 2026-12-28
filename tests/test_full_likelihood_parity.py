@@ -4,7 +4,8 @@ import math
 import pytest
 import torch
 
-from survcraft import adapters as ad, losses as lm, survival as sm
+from survcraft.model import TorchModel
+from survcraft import losses as lm, survival as sm
 from survcraft.survival.modes import TIME_MODES
 
 
@@ -49,7 +50,7 @@ def test_full_likelihood_paths_agree_for_regular_predictions(module_cls, dtype, 
     x = torch.linspace(-0.4, 0.4, 7 * module.get_param_number(), dtype=dtype).reshape(7, -1)
     events = torch.tensor(event_values)
     times = torch.linspace(0.5, 2.0, 7, dtype=dtype)
-    model = ad.TorchModel(torch.nn.Identity(), module)
+    model = TorchModel(torch.nn.Identity(), module)
     # Stay above the log floor, where safe_log is the plain logarithm.
     for mode, mask in [("hazard", events), ("survival", torch.ones_like(events))]:
         probs = torch.diagonal(model(mode, x[mask], times[mask]).reshape(mask.sum(), mask.sum()))
@@ -99,7 +100,7 @@ def test_full_likelihood_log_edge_cases(probabilities, expected):
 
 def test_full_likelihood_whole_batch_path_changes_training_batch_norm_values():
     # The event group has different statistics from the full batch.
-    model = ad.TorchModel(torch.nn.BatchNorm1d(1, affine=False, track_running_stats=False),
+    model = TorchModel(torch.nn.BatchNorm1d(1, affine=False, track_running_stats=False),
                           sm.ExponentialSurvivalModule()).train()
     x = torch.arange(-3., 4.).reshape(-1, 1)
     events = torch.tensor([True, True, True, False, False, False, False])
@@ -126,7 +127,7 @@ def competing_risks_module():
                          ids=["weibull", "competing-risks"])
 def test_gpu_path_has_no_dynamic_indexing(module_factory):
     module = module_factory()
-    model = ad.TorchModel(torch.nn.Linear(3, module.get_param_number()), module)
+    model = TorchModel(torch.nn.Linear(3, module.get_param_number()), module)
     x, times = torch.randn(16, 3), torch.rand(16) + 0.1
     events = torch.arange(16) % 3
     loss = lm.FullLikelihoodLoss(gpu_mode=True)
@@ -142,6 +143,6 @@ def test_torch_model_checks_each_joint_output():
             survival, density, hazard = super().survival_and_density(params, times)
             return survival, density.clone().fill_(float("nan")), hazard
 
-    model = ad.TorchModel(torch.nn.Identity(), BadDensity())
+    model = TorchModel(torch.nn.Identity(), BadDensity())
     with pytest.raises(Exception, match=r"survival_and_density\[density\]"):
         model("survival_and_density", torch.zeros(2, 1), torch.ones(2, 1), check_divergence="raise")

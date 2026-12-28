@@ -98,7 +98,7 @@ class ClassificationLoss(BaseSurvivalLoss):
 
     Event codes must not exceed the number of model causes K. This is not
     checked here, since it needs a device-to-host readback per batch, but
-    once on the CPU by :meth:`survcraft.adapters.SurvivalPredictor.train`.
+    once on the CPU by :meth:`survcraft.estimators.SurvivalPredictor.train`.
 
     With gpu_mode=True, predictions and labels keep their full (n, T) shape
     during reduction; excluded predictions are replaced with safe values
@@ -157,7 +157,7 @@ class ClassificationLoss(BaseSurvivalLoss):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")``
-            following the prediction contract of survcraft.adapters.TorchModel,
+            following the prediction contract of survcraft.model.TorchModel,
             supporting the ``failure`` mode.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.

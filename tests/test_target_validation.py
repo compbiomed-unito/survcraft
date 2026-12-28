@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from survcraft import adapters as ad
+from survcraft.estimators import SurvivalPredictor
 
 
 def test_fit_accepts_independent_target_field_names():
@@ -10,7 +10,7 @@ def test_fit_accepts_independent_target_field_names():
                  dtype=[("status", "?"), ("duration", "i4")])
     y_test = np.array([(True, 1.5), (False, 2.5)],
                       dtype=[("observed", "?"), ("followup", "f8")])
-    predictor = ad.SurvivalPredictor(device="cpu", epochs=1, verbose=0, history=True)
+    predictor = SurvivalPredictor(device="cpu", epochs=1, verbose=0, history=True)
 
     assert predictor.fit(X, y, X_test=X[:2], y_test=y_test) is predictor
     assert len(predictor.train_history_) == 1
@@ -37,7 +37,7 @@ def test_fit_accepts_independent_target_field_names():
 @pytest.mark.parametrize("warm_start", [False, True])
 def test_fit_rejects_malformed_targets_before_training(monkeypatch, target, message,
                                                        target_name, warm_start):
-    predictor = ad.SurvivalPredictor(warm_start=warm_start)
+    predictor = SurvivalPredictor(warm_start=warm_start)
 
     def unexpected_train(**kwargs):
         pytest.fail("invalid targets must be rejected before training")

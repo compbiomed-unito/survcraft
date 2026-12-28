@@ -9,7 +9,9 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad, losses as lm
+from survcraft.builders import ExponentialSurvivalAdapter, FeedForwardNetAdapter
+from survcraft.estimators import SurvivalPredictor
+from survcraft import losses as lm
 
 
 spec = importlib.util.spec_from_file_location(
@@ -45,9 +47,9 @@ def data():
 def predictor():
     # Factory-side randomness must also be isolated from warm-up fits.
     torch.rand(3)
-    return ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[4]),
-        survival=ad.ExponentialSurvivalAdapter(), loss=lm.FullLikelihoodLoss(),
+    return SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[4]),
+        survival=ExponentialSurvivalAdapter(), loss=lm.FullLikelihoodLoss(),
         epochs=1, device="cpu",
     )
 

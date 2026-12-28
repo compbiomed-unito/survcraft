@@ -4,7 +4,8 @@ import math
 import pytest
 import torch
 
-from survcraft import adapters as ad, losses as lm, survival as sm
+from survcraft.model import TorchModel
+from survcraft import losses as lm, survival as sm
 from survcraft.numerics import safe_log
 
 
@@ -15,7 +16,7 @@ def test_exponential_underflowed_rate_has_safe_filtered_gradients(dtype, mode):
     with torch.no_grad():
         linear.weight.fill_(1)
         linear.bias.zero_()
-    model = ad.TorchModel(linear, sm.ExponentialSurvivalModule().to(dtype))
+    model = TorchModel(linear, sm.ExponentialSurvivalModule().to(dtype))
     x = torch.tensor([[-1000.], [0.]], dtype=dtype, requires_grad=True)
     preds = model(mode, x, check_divergence="no")
     assert preds[0].isposinf()
@@ -64,7 +65,7 @@ def test_weibull_zero_time_alone_has_safe_gradients(mode):
 @pytest.mark.parametrize("gpu_mode", [False, True])
 @pytest.mark.parametrize("events", [[True, False], [True, True], [False, False]])
 def test_full_likelihood_zero_probabilities_and_empty_groups_have_safe_gradients(gpu_mode, events):
-    model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
+    model = TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
     x = torch.zeros((2, 1), requires_grad=True)
     loss = lm.FullLikelihoodLoss(gpu_mode=gpu_mode)(
         model, x, torch.tensor(events), torch.tensor([1., 10000.]), check_divergence="no")
@@ -76,7 +77,7 @@ def test_full_likelihood_zero_probabilities_and_empty_groups_have_safe_gradients
 @pytest.mark.parametrize("gpu_mode", [False, True])
 def test_full_likelihood_matches_previous_finite_value_and_gradient(gpu_mode):
     x = torch.tensor([[0.2], [0.4], [0.6], [0.8]], requires_grad=True)
-    model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
+    model = TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
     events = torch.tensor([True, False, True, False])
     times = torch.tensor([1., 2., 3., 4.])
     loss = lm.FullLikelihoodLoss(censoring_alpha=0.7, gpu_mode=gpu_mode)(model, x, events, times)
@@ -112,7 +113,7 @@ def test_full_likelihood_weibull_zero_time_has_finite_shared_gradients(gpu_mode)
     with torch.no_grad():
         linear.weight.fill_(0.1)
         linear.bias.zero_()
-    model = ad.TorchModel(linear, sm.WeibullSurvivalModule())
+    model = TorchModel(linear, sm.WeibullSurvivalModule())
     x = torch.tensor([[0.], [1.], [2.], [3.]])
     loss = lm.FullLikelihoodLoss(gpu_mode=gpu_mode)(
         model, x, torch.tensor([True, False, True, False]),

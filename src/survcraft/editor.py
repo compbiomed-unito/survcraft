@@ -5,7 +5,7 @@ Notes
 :func:`edit_model` shows a data-flow diagram, built with ``anywidget``, in
 which an input adapter, a survival adapter (a box that may contain nested
 survival adapters) and a sum of losses are assembled from left to right into
-a :class:`survcraft.adapters.SurvivalPredictor`. Lines carry the widths of
+a :class:`survcraft.estimators.SurvivalPredictor`. Lines carry the widths of
 the raw parameter vectors exchanged by the modules. Install it with
 ``pip install "survcraft[editor]"``; the page uses no external resources.
 
@@ -32,7 +32,9 @@ import numpy
 import torch
 import traitlets
 
-from . import adapters, util
+from . import util
+from .builders.survival import BaseSurvivalAdapter
+from .estimators import SurvivalPredictor
 from .losses.base import LinearCombinationLoss
 
 _NONE = type(None)
@@ -86,10 +88,10 @@ def _describe_hint(hint):
         return "int_list", extra
     if origin is collections.abc.Callable:
         return "activation", dict(extra, choices=_activation_names())
-    if isinstance(hint, type) and issubclass(hint, adapters.BaseSurvivalAdapter):
+    if isinstance(hint, type) and issubclass(hint, BaseSurvivalAdapter):
         return "slot", extra
     if origin in (collections.abc.Sequence, list) and isinstance(args[0], type) \
-            and issubclass(args[0], adapters.BaseSurvivalAdapter):
+            and issubclass(args[0], BaseSurvivalAdapter):
         return "slot_list", extra
     return "json", extra
 
@@ -120,7 +122,7 @@ def _constructor_params(cls):
 
 @functools.lru_cache(maxsize=None)
 def _registry():
-    registry = {"SurvivalPredictor": (adapters.SurvivalPredictor, "predictor")}
+    registry = {"SurvivalPredictor": (SurvivalPredictor, "predictor")}
     registry.update({c.__name__: (c, "input") for c in util.get_input_adapters()})
     registry.update({c.__name__: (c, "survival") for c in util.get_survival_adapters()})
     registry.update({
@@ -137,7 +139,7 @@ def _catalog():
         docs = _param_docs(cls)
         params, slots = [], []
         for pname, hint, default in _constructor_params(cls):
-            if cls is adapters.SurvivalPredictor and pname in ("input", "survival", "loss"):
+            if cls is SurvivalPredictor and pname in ("input", "survival", "loss"):
                 slots.append({"name": pname, "accepts": pname, "list": pname == "loss", "min": 1})
                 continue
             ptype, extra = _describe_hint(hint)
@@ -255,7 +257,7 @@ def to_spec(model):
 
     Parameters
     ----------
-    model : survcraft.adapters.SurvivalPredictor
+    model : survcraft.estimators.SurvivalPredictor
         Predictor whose configuration is read; it need not be fitted.
 
     Returns
@@ -273,7 +275,7 @@ def to_spec(model):
         If it uses a class or a parameter value the editor cannot represent,
         such as a user-defined adapter or a custom activation.
     """
-    if not isinstance(model, adapters.SurvivalPredictor):
+    if not isinstance(model, SurvivalPredictor):
         raise TypeError(f"expected a SurvivalPredictor, got {type(model).__name__}")
     return _to_node(model)
 
@@ -337,7 +339,7 @@ def _call(head, args, brackets="()"):
 
 def _node_code(node, uses_torch):
     entry = _entry(node["class"])
-    prefix = "lm." if entry["kind"] == "loss" else "ad."
+    prefix = {"loss": "lm.", "predictor": ""}.get(entry["kind"], "bd.")
     args = []
     for s in entry["slots"]:
         value = node.get("slots", {}).get(s["name"])
@@ -378,12 +380,16 @@ def to_code(spec):
     Returns
     -------
     str
-        Imports followed by ``model = ad.SurvivalPredictor(...)``. Only
+        Imports followed by ``model = SurvivalPredictor(...)``. Only
         parameters that differ from their defaults are written.
     """
     uses_torch = []
     body = _node_code(spec, uses_torch)
-    imports = ["from survcraft import adapters as ad", "from survcraft import losses as lm"]
+    imports = [
+        "from survcraft import builders as bd",
+        "from survcraft import losses as lm",
+        "from survcraft.estimators import SurvivalPredictor",
+    ]
     if uses_torch:
         imports.append("import torch")
     return "\n".join(imports) + "\n\nmodel = " + body + "\n"
@@ -447,7 +453,7 @@ class ModelEditor(anywidget.AnyWidget):
 
     Parameters
     ----------
-    model : survcraft.adapters.SurvivalPredictor, optional
+    model : survcraft.estimators.SurvivalPredictor, optional
         Predictor opened in the editor; defaults to ``SurvivalPredictor()``.
     on_save : callable, optional
         Called as ``on_save(model)`` with each successfully saved predictor.
@@ -457,7 +463,7 @@ class ModelEditor(anywidget.AnyWidget):
 
     Attributes
     ----------
-    model : survcraft.adapters.SurvivalPredictor
+    model : survcraft.estimators.SurvivalPredictor
         The supplied predictor until the first save, then a new unfitted
         predictor built at each click on "Save changes".
     spec : dict
@@ -484,7 +490,7 @@ class ModelEditor(anywidget.AnyWidget):
     status = traitlets.Unicode().tag(sync=True)
 
     def __init__(self, model=None, on_save=None, n_features=None):
-        model = adapters.SurvivalPredictor() if model is None else model
+        model = SurvivalPredictor() if model is None else model
         spec = to_spec(model)
         super().__init__(catalog=catalog(), spec=spec, code=to_code(spec))
         if n_features is None and hasattr(model, "model_"):
@@ -538,7 +544,7 @@ def edit_model(model=None, on_save=None, n_features=None):
 
     Parameters
     ----------
-    model : survcraft.adapters.SurvivalPredictor, optional
+    model : survcraft.estimators.SurvivalPredictor, optional
         Predictor to edit; defaults to ``SurvivalPredictor()``.
     on_save : callable, optional
         Called as ``on_save(model)`` after each successful save.

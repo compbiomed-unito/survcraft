@@ -2,7 +2,12 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad
+from survcraft.builders import (
+    FeedForwardNetAdapter,
+    MixtureSurvivalAdapter,
+    WeibullSurvivalAdapter,
+)
+from survcraft.estimators import SurvivalPredictor
 from survcraft import survival as sm
 from survcraft.numerics import log1mexp
 from survcraft.losses import BCEBatchTimesLoss
@@ -108,9 +113,9 @@ def test_weibull_log_failure_is_exact_where_the_power_underflows(dtype):
 
 
 def test_bce_training_with_an_overflowing_weibull_mixture_component():
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[]),
-        survival=ad.MixtureSurvivalAdapter([ad.WeibullSurvivalAdapter() for _ in range(3)]),
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetAdapter(hidden_sizes=[]),
+        survival=MixtureSurvivalAdapter([WeibullSurvivalAdapter() for _ in range(3)]),
         loss=BCEBatchTimesLoss(max_times=8),
         epochs=2,
         batch_size=4,

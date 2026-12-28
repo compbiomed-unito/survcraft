@@ -12,7 +12,7 @@ def _event_cause_log_hazards(model, x, event_times, event_codes, **kwargs):
     Parameters
     ----------
     model : callable
-        Model following the prediction contract of survcraft.adapters.TorchModel.
+        Model following the prediction contract of survcraft.model.TorchModel.
     x : torch.Tensor, shape (n_samples, n_features)
         Feature matrix.
     event_times : torch.Tensor, shape (n_events,)
@@ -42,7 +42,7 @@ def compute_partial_likelihood_iter(model, x, events, times):
     ----------
     model : torch.nn.Module
         Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-        contract of survcraft.adapters.TorchModel.
+        contract of survcraft.model.TorchModel.
     x : torch.Tensor, shape (n_samples, n_features)
         Floating feature matrix on the model device.
     events : torch.Tensor of bool, shape (n_samples,)
@@ -79,7 +79,7 @@ def compute_partial_likelihood_vec(model, x, event, time, epsilon):
     ----------
     model : torch.nn.Module
         Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-        contract of survcraft.adapters.TorchModel.
+        contract of survcraft.model.TorchModel.
     x : torch.Tensor, shape (n_samples, n_features)
         Floating feature matrix on the model device.
     event : torch.Tensor of bool, shape (n_samples,)
@@ -119,7 +119,7 @@ def compute_partial_likelihood_vec_safe(model, x, event, time, check_divergence=
     ----------
     model : torch.nn.Module
         Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-        contract of survcraft.adapters.TorchModel.
+        contract of survcraft.model.TorchModel.
     x : torch.Tensor, shape (n_samples, n_features)
         Floating feature matrix on the model device.
     event : torch.Tensor of int64 or bool, shape (n_samples,)
@@ -166,7 +166,7 @@ def compute_partial_likelihood_sorted(model, x, event, time, epsilon):
     ----------
     model : torch.nn.Module
         Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-        contract of survcraft.adapters.TorchModel.
+        contract of survcraft.model.TorchModel.
     x : torch.Tensor, shape (n_samples, n_features)
         Floating feature matrix on the model device.
     event : torch.Tensor of bool, shape (n_samples,)
@@ -238,7 +238,7 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
         ----------
         model : torch.nn.Module
             Callable ``model(mode, x, times=None, *, check_divergence="raise")`` following the prediction
-            contract of survcraft.adapters.TorchModel.
+            contract of survcraft.model.TorchModel.
         x : torch.Tensor, shape (n_samples, n_features)
             Floating feature matrix on the model device.
         events : torch.Tensor of bool or int, shape (n_samples,)

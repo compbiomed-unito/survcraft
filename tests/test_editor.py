@@ -7,7 +7,18 @@ import torch
 
 pytest.importorskip("anywidget")
 
-from survcraft import adapters as ad
+from survcraft.builders import (
+    AcceleratedFailureTimeSurvivalAdapter,
+    CompetingRisksSurvivalAdapter,
+    ExponentialSurvivalAdapter,
+    FeedForwardNetAdapter,
+    LogNormalSurvivalAdapter,
+    MixtureSurvivalAdapter,
+    ProportionalHazardSurvivalAdapter,
+    StepExpSurvivalAdapter,
+    WeibullSurvivalAdapter,
+)
+from survcraft.estimators import SurvivalPredictor, SurvivalSimulator
 from survcraft import editor
 from survcraft import losses as lm
 from survcraft import util
@@ -18,30 +29,30 @@ def same_config(a, b):
 
 
 MODELS = {
-    "ph_weibull": ad.SurvivalPredictor(
-        survival=ad.ProportionalHazardSurvivalAdapter(baseline=ad.WeibullSurvivalAdapter()),
+    "ph_weibull": SurvivalPredictor(
+        survival=ProportionalHazardSurvivalAdapter(baseline=WeibullSurvivalAdapter()),
         loss=lm.FullLikelihoodLoss(),
     ),
-    "mixture": ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(
+    "mixture": SurvivalPredictor(
+        input=FeedForwardNetAdapter(
             hidden_sizes=[16, 8], hidden_activation=torch.nn.Tanh,
             output_activation=torch.nn.Softplus, dropout=0.2,
         ),
-        survival=ad.MixtureSurvivalAdapter(baselines=[
-            ad.WeibullSurvivalAdapter(),
-            ad.AcceleratedFailureTimeSurvivalAdapter(baseline=ad.StepExpSurvivalAdapter(breaks=[0.0, 1.0, 2.0])),
-            ad.LogNormalSurvivalAdapter(),
+        survival=MixtureSurvivalAdapter(baselines=[
+            WeibullSurvivalAdapter(),
+            AcceleratedFailureTimeSurvivalAdapter(baseline=StepExpSurvivalAdapter(breaks=[0.0, 1.0, 2.0])),
+            LogNormalSurvivalAdapter(),
         ]),
         loss=lm.FullLikelihoodLoss(censoring_alpha=0.5) + 0.1 * lm.BrierLoss(),
         epochs=50, learning_rate=1e-3, check_divergence="warn",
     ),
-    "competing": ad.SurvivalPredictor(
-        survival=ad.CompetingRisksSurvivalAdapter(
-            cause_modules=[ad.WeibullSurvivalAdapter(), ad.ExponentialSurvivalAdapter()], time_grid=None,
+    "competing": SurvivalPredictor(
+        survival=CompetingRisksSurvivalAdapter(
+            cause_modules=[WeibullSurvivalAdapter(), ExponentialSurvivalAdapter()], time_grid=None,
         ),
         loss=lm.FullLikelihoodLoss(),
     ),
-    "batch_losses": ad.SurvivalPredictor(
+    "batch_losses": SurvivalPredictor(
         loss=2 * lm.BCEBatchTimesLoss(max_times=None, random_sampling=True) + lm.PartialLikelihoodLoss(),
     ),
 }
@@ -94,27 +105,27 @@ def test_coefficients_are_tidied():
 
 
 def test_arrays_become_lists():
-    model = ad.SurvivalPredictor(survival=ad.ProportionalHazardSurvivalAdapter(baseline_params=np.zeros(3)))
+    model = SurvivalPredictor(survival=ProportionalHazardSurvivalAdapter(baseline_params=np.zeros(3)))
     assert editor.to_spec(model)["slots"]["survival"]["params"]["baseline_params"] == [0.0, 0.0, 0.0]
 
 
 def test_unrepresentable_models_are_rejected():
     with pytest.raises(TypeError):
-        editor.to_spec(ad.SurvivalSimulator())
+        editor.to_spec(SurvivalSimulator())
     with pytest.raises(ValueError, match="activation"):
-        editor.to_spec(ad.SurvivalPredictor(input=ad.FeedForwardNetAdapter(hidden_activation=lambda: torch.nn.ReLU())))
+        editor.to_spec(SurvivalPredictor(input=FeedForwardNetAdapter(hidden_activation=lambda: torch.nn.ReLU())))
 
-    class CustomAdapter(ad.WeibullSurvivalAdapter):
+    class CustomAdapter(WeibullSurvivalAdapter):
         pass
 
     with pytest.raises(ValueError, match="not available"):
-        editor.to_spec(ad.SurvivalPredictor(survival=CustomAdapter()))
+        editor.to_spec(SurvivalPredictor(survival=CustomAdapter()))
 
 
 def test_editor_defaults_to_library_default():
     ed = editor.ModelEditor()
-    assert same_config(ed.model, ad.SurvivalPredictor())
-    assert ed.spec == editor.to_spec(ad.SurvivalPredictor())
+    assert same_config(ed.model, SurvivalPredictor())
+    assert ed.spec == editor.to_spec(SurvivalPredictor())
     assert ed.code == editor.to_code(ed.spec)
 
 
@@ -159,11 +170,11 @@ def test_catalog_defaults_build():
     assert [b["class"] for b in mixture["slots"]["baselines"]] == ["StepExpSurvivalAdapter"] * 3
 
 
-NESTED = ad.SurvivalPredictor(
-    survival=ad.CompetingRisksSurvivalAdapter(cause_modules=[
-        ad.MixtureSurvivalAdapter(),
-        ad.ProportionalHazardSurvivalAdapter(),
-        ad.WeibullSurvivalAdapter(),
+NESTED = SurvivalPredictor(
+    survival=CompetingRisksSurvivalAdapter(cause_modules=[
+        MixtureSurvivalAdapter(),
+        ProportionalHazardSurvivalAdapter(),
+        WeibullSurvivalAdapter(),
     ]),
 )
 
@@ -183,8 +194,8 @@ def test_interfaces_of_nested_model():
 
 
 def test_interfaces_with_fixed_baseline_and_empty_slot():
-    spec = editor.to_spec(ad.SurvivalPredictor(
-        survival=ad.ProportionalHazardSurvivalAdapter(baseline=ad.WeibullSurvivalAdapter(), baseline_params=[0.0, 0.0]),
+    spec = editor.to_spec(SurvivalPredictor(
+        survival=ProportionalHazardSurvivalAdapter(baseline=WeibullSurvivalAdapter(), baseline_params=[0.0, 0.0]),
     ))
     assert editor._interfaces(spec)["survival"]["feeds"]["survival/baseline"]["source"] == "fixed"
     spec = editor.to_spec(NESTED)
@@ -210,5 +221,5 @@ def test_n_features_from_fitted_model():
     X = rng.normal(size=(64, 3)).astype(np.float32)
     y = np.zeros(64, dtype=[("event", "?"), ("time", "f4")])
     y["event"], y["time"] = True, rng.uniform(0.1, 2.0, size=64)
-    model = ad.SurvivalPredictor(epochs=1).fit(X, y)
+    model = SurvivalPredictor(epochs=1).fit(X, y)
     assert editor.ModelEditor(model).n_features == 3
