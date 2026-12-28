@@ -1,21 +1,13 @@
-r"""Differentiable survival distributions and parameter transformations.
-
-Notes
------
-A survival module maps unconstrained raw parameters to named distribution
-parameters and evaluates a selected quantity. See :class:`BaseSurvivalModule`
-for mode, shape, and device contracts. For nonnegative event time T,
-:math:`F(t)=P(T\leq t)`, :math:`S(t)=1-F(t)`, :math:`f(t)=F'(t)`, and
-:math:`h(t)=f(t)/S(t)`. Concrete docstrings describe numerical departures
-from these identities. Risk is a ranking score, with larger values
-indicating earlier events; it is implemented only by selected modules.
-"""
+r"""Base class defining the survival module contract."""
 
 import functools
-import math
-from typing import Callable, NamedTuple
-import torch
 from warnings import warn
+
+import torch
+
+from .derivations import _per_sample_modes, _pinned_rules, _resolve
+from .modes import CAUSE_MODES, JOINT_OUTPUTS, LOG_MODES, QUANTITIES, TIME_MODES
+
 
 # for compatibility with older torch version (e.g. 1.4)
 if not hasattr(torch, "pi"):
@@ -24,9 +16,12 @@ if not hasattr(torch, "pi"):
     torch.pi = math.pi
 if not hasattr(torch, "square"):
     torch.square = lambda x: x * x
+
+
 def _map_outputs(fn, ret):
     r"""Apply fn to a prediction, or to each element of a joint prediction."""
     return tuple(fn(r) for r in ret) if isinstance(ret, tuple) else fn(ret)
+
 
 _is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
 # (class, calling method, called quantity) already warned about
@@ -891,4 +886,3 @@ class BaseSurvivalModule(torch.nn.Module):
         raise NotImplementedError(
             f"risk method not implemented in {type(self).__name__}"
         )
-

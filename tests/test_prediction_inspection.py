@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from survcraft import adapters as ad
-from survcraft import survival_modules as sm
+from survcraft import survival as sm
 
 
 @pytest.mark.parametrize("policy", ["raise", "warn", "no"])

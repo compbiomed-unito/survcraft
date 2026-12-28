@@ -1,21 +1,13 @@
-r"""Differentiable survival distributions and parameter transformations.
+r"""Random fractal-noise survival curves for simulation."""
 
-Notes
------
-A survival module maps unconstrained raw parameters to named distribution
-parameters and evaluates a selected quantity. See :class:`BaseSurvivalModule`
-for mode, shape, and device contracts. For nonnegative event time T,
-:math:`F(t)=P(T\leq t)`, :math:`S(t)=1-F(t)`, :math:`f(t)=F'(t)`, and
-:math:`h(t)=f(t)/S(t)`. Concrete docstrings describe numerical departures
-from these identities. Risk is a ranking score, with larger values
-indicating earlier events; it is implemented only by selected modules.
-"""
+import random  # FIXME use maybe torch and a generator for random
 
-import functools
-import math
-from typing import Callable, NamedTuple
+import numpy  # FIXME can we just use torch?
 import torch
-from warnings import warn
+
+from .base import BaseSurvivalModule
+from .parameters import SurvivalParameter
+
 
 def fractal_noise_generator(steps, backbone=2):
     r"""Refine random backbone values by noisy midpoint interpolation.
@@ -55,6 +47,7 @@ def fractal_noise_generator(steps, backbone=2):
             )
         b = bb
     return b
+
 
 class FractalNoiseSurvivalModule(BaseSurvivalModule):
     r"""Interpolate a random failure curve and a separate density profile.
@@ -248,5 +241,3 @@ class FractalNoiseSurvivalModule(BaseSurvivalModule):
         BaseSurvivalModule : Shared tensor and device contract.
         """
         return self._interp(params, times, self.density_distr_, left=0.0, right=0.0)
-
-

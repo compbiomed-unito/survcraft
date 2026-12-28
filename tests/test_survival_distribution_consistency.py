@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from survcraft import survival_modules as sm
+from survcraft import survival as sm
 from survcraft.util import get_subclasses_in_module
 
 

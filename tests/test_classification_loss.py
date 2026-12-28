@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from survcraft import adapters as ad, loss_modules as lm, survival_modules as sm
+from survcraft import adapters as ad, loss_modules as lm, survival as sm
 
 
 class FixedClassificationLoss(lm.ClassificationFixedTimesLoss):

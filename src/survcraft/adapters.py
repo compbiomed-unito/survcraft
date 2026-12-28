@@ -14,7 +14,19 @@ from abc import ABC, abstractmethod
 
 from .inputs.feed_forward import FeedForwardNet
 from .inputs.linear_function import LinearFunctionInputModule
-from . import survival_modules
+from .survival.accelerated_failure_time import AcceleratedFailureTimeSurvivalModule
+from .survival.base import BaseSurvivalModule
+from .survival.competing_risks import CompetingRisksSurvivalModule
+from .survival.exponential import ExponentialSurvivalModule
+from .survival.fractal_noise import FractalNoiseSurvivalModule
+from .survival.inverse_gaussian import InverseGaussianSurvivalModule
+from .survival.levy import LevySurvivalModule
+from .survival.log_normal import LogNormalSurvivalModule
+from .survival.mixture import MixtureSurvivalModule
+from .survival.modes import CAUSE_MODES, JOINT_OUTPUTS
+from .survival.proportional_hazard import ProportionalHazardSurvivalModule
+from .survival.step_exp import StepExpSurvivalModule
+from .survival.weibull import WeibullSurvivalModule
 from sklearn.base import BaseEstimator
 from . import loss_modules
 from dataclasses import dataclass, field
@@ -278,7 +290,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
 
     Attributes
     ----------
-    module_class : type of survcraft.survival_modules.BaseSurvivalModule
+    module_class : type of survcraft.survival.BaseSurvivalModule
         Constructor supplied by concrete adapters.
     simulation_only : bool, default=False
         Class attribute. If True, the adapter is intended for simulation and
@@ -292,7 +304,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
     ``get_module`` validates paired outcome vectors, transforms constructor
     parameters from ``get_params(deep=False)``, and creates a fresh module.
     The input adapter uses its ``get_param_number()`` as the output width.
-    See :class:`survcraft.survival_modules.BaseSurvivalModule` for raw and
+    See :class:`survcraft.survival.BaseSurvivalModule` for raw and
     processed parameter shapes and prediction modes. Construction neither
     fits the module nor moves it to a device. Outcomes are boolean event
     indicators or nonnegative integer cause codes (0 = censored, k >= 1 =
@@ -304,12 +316,12 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
     """
     @property
     @abstractmethod
-    def module_class(self) -> type[survival_modules.BaseSurvivalModule]:
+    def module_class(self) -> type[BaseSurvivalModule]:
         r"""Return the survival module constructor.
 
         Returns
         -------
-        type of survcraft.survival_modules.BaseSurvivalModule
+        type of survcraft.survival.BaseSurvivalModule
             Constructor accepting transformed adapter parameters.
         """
         raise NotImplementedError
@@ -327,7 +339,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
 
     def get_module(
         self, event: Optional[ArrayLike], time: Optional[ArrayLike]
-    ) -> survival_modules.BaseSurvivalModule:
+    ) -> BaseSurvivalModule:
         r"""Build a fresh survival module using optional outcomes.
 
         Parameters
@@ -340,7 +352,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
 
         Returns
         -------
-        survcraft.survival_modules.BaseSurvivalModule
+        survcraft.survival.BaseSurvivalModule
             Module following the :class:`BaseSurvivalAdapter` construction contract.
 
         Raises
@@ -380,9 +392,9 @@ class ExponentialSurvivalAdapter(BaseSurvivalAdapter):
     -----
     Uses the construction contract in :class:`BaseSurvivalAdapter` and the
     parameterization and formulas in
-    :class:`survcraft.survival_modules.ExponentialSurvivalModule`.
+    :class:`survcraft.survival.ExponentialSurvivalModule`.
     """
-    module_class = survival_modules.ExponentialSurvivalModule
+    module_class = ExponentialSurvivalModule
 
 
 class WeibullSurvivalAdapter(BaseSurvivalAdapter):
@@ -392,9 +404,9 @@ class WeibullSurvivalAdapter(BaseSurvivalAdapter):
     -----
     Uses the construction contract in :class:`BaseSurvivalAdapter` and the
     parameterization and formulas in
-    :class:`survcraft.survival_modules.WeibullSurvivalModule`.
+    :class:`survcraft.survival.WeibullSurvivalModule`.
     """
-    module_class = survival_modules.WeibullSurvivalModule
+    module_class = WeibullSurvivalModule
 
 
 class LogNormalSurvivalAdapter(BaseSurvivalAdapter):
@@ -404,9 +416,9 @@ class LogNormalSurvivalAdapter(BaseSurvivalAdapter):
     -----
     Uses the construction contract in :class:`BaseSurvivalAdapter` and the
     parameterization and formulas in
-    :class:`survcraft.survival_modules.LogNormalSurvivalModule`.
+    :class:`survcraft.survival.LogNormalSurvivalModule`.
     """
-    module_class = survival_modules.LogNormalSurvivalModule
+    module_class = LogNormalSurvivalModule
 
 class LevySurvivalAdapter(BaseSurvivalAdapter):
     r"""Build a Lévy first-passage survival module.
@@ -415,9 +427,9 @@ class LevySurvivalAdapter(BaseSurvivalAdapter):
     -----
     Uses the construction contract in :class:`BaseSurvivalAdapter` and the
     parameterization and formulas in
-    :class:`survcraft.survival_modules.LevySurvivalModule`.
+    :class:`survcraft.survival.LevySurvivalModule`.
     """
-    module_class = survival_modules.LevySurvivalModule
+    module_class = LevySurvivalModule
     
 class InverseGaussianSurvivalAdapter(BaseSurvivalAdapter):
     r"""Build a inverse-Gaussian first-passage survival module.
@@ -426,9 +438,9 @@ class InverseGaussianSurvivalAdapter(BaseSurvivalAdapter):
     -----
     Uses the construction contract in :class:`BaseSurvivalAdapter` and the
     parameterization and formulas in
-    :class:`survcraft.survival_modules.InverseGaussianSurvivalModule`.
+    :class:`survcraft.survival.InverseGaussianSurvivalModule`.
     """
-    module_class = survival_modules.InverseGaussianSurvivalModule
+    module_class = InverseGaussianSurvivalModule
 
 
 @dataclass
@@ -454,13 +466,13 @@ class FractalNoiseSurvivalAdapter(BaseSurvivalAdapter):
     -----
     Uses :class:`BaseSurvivalAdapter`. This module has no trainable raw
     parameters and uses NumPy interpolation; see the numerical and device
-    limitations in :class:`survcraft.survival_modules.FractalNoiseSurvivalModule`.
+    limitations in :class:`survcraft.survival.FractalNoiseSurvivalModule`.
     """
     max_time: float = 1.0
     backbone_length: int = 1
     seed: Optional[int] = None
 
-    module_class = survival_modules.FractalNoiseSurvivalModule
+    module_class = FractalNoiseSurvivalModule
     simulation_only: ClassVar[bool] = True
 
 
@@ -492,7 +504,7 @@ class StepExpSurvivalAdapter(BaseSurvivalAdapter):
     ``arange(b) / b`` of observed event times; the first break is set to zero
     and duplicates are removed. Without outcomes the grid is ``arange(b)/b``.
     This describes a piecewise constant *density*, not a piecewise constant
-    hazard. See :class:`survcraft.survival_modules.StepExpSurvivalModule`
+    hazard. See :class:`survcraft.survival.StepExpSurvivalModule`
     for formulas.
     """
     breaks: Union[int, ArrayLike] = 10
@@ -549,7 +561,7 @@ class StepExpSurvivalAdapter(BaseSurvivalAdapter):
         return torch.tensor(_validate_time_grid(time_breaks, name="breaks"))
  
 
-    module_class = survival_modules.StepExpSurvivalModule
+    module_class = StepExpSurvivalModule
     param_funcs = {
         "breaks": preprocess_breaks,
     }
@@ -600,10 +612,10 @@ class ProportionalHazardSurvivalAdapter(DerivedSurvivalAdapter):
     -----
     Includes the inherited :class:`DerivedSurvivalAdapter` options and
     uses :class:`BaseSurvivalAdapter` construction. See
-    :class:`survcraft.survival_modules.ProportionalHazardSurvivalModule` for
+    :class:`survcraft.survival.ProportionalHazardSurvivalModule` for
     formulas and the handling of fixed baseline tensors.
     """
-    module_class = survival_modules.ProportionalHazardSurvivalModule
+    module_class = ProportionalHazardSurvivalModule
 
 @dataclass
 class AcceleratedFailureTimeSurvivalAdapter(DerivedSurvivalAdapter):
@@ -621,10 +633,10 @@ class AcceleratedFailureTimeSurvivalAdapter(DerivedSurvivalAdapter):
     -----
     Includes the inherited :class:`DerivedSurvivalAdapter` options and
     uses :class:`BaseSurvivalAdapter` construction. See
-    :class:`survcraft.survival_modules.AcceleratedFailureTimeSurvivalModule` for
+    :class:`survcraft.survival.AcceleratedFailureTimeSurvivalModule` for
     formulas and the handling of fixed baseline tensors.
     """
-    module_class = survival_modules.AcceleratedFailureTimeSurvivalModule
+    module_class = AcceleratedFailureTimeSurvivalModule
 
 
 @dataclass
@@ -645,7 +657,7 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
     Notes
     -----
     Uses :class:`BaseSurvivalAdapter`. Every component receives the same
-    outcomes. See :class:`survcraft.survival_modules.MixtureSurvivalModule`
+    outcomes. See :class:`survcraft.survival.MixtureSurvivalModule`
     for formulas and raw parameter ordering.
     """
     baselines: Sequence[BaseSurvivalAdapter] = field(
@@ -658,7 +670,7 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
         baselines: Sequence[BaseSurvivalAdapter],
         event: Optional[numpy.ndarray],
         time: Optional[numpy.ndarray],
-    ) -> list[survival_modules.BaseSurvivalModule]:
+    ) -> list[BaseSurvivalModule]:
         r"""Construct each mixture component from the shared outcomes.
 
         Parameters
@@ -672,7 +684,7 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
 
         Returns
         -------
-        list of survcraft.survival_modules.BaseSurvivalModule
+        list of survcraft.survival.BaseSurvivalModule
             Fresh component modules in the supplied order.
 
         Raises
@@ -686,7 +698,7 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
             b.get_module(event, time) for b in baselines
         ]
 
-    module_class = survival_modules.MixtureSurvivalModule
+    module_class = MixtureSurvivalModule
     param_funcs = {
         "baselines": preprocess_baselines,
     }
@@ -729,7 +741,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     The integration grid only affects the ``failure`` mode (the cumulative
     incidence functions), which is not used by the likelihood loss. Requested times outside the grid are still handled,
     since they are added to the integration nodes, but with coarser steps.
-    See :class:`survcraft.survival_modules.CompetingRisksSurvivalModule` for
+    See :class:`survcraft.survival.CompetingRisksSurvivalModule` for
     formulas and raw parameter ordering.
     """
     cause_modules: Sequence[BaseSurvivalAdapter] = field(
@@ -744,7 +756,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
         cause_modules: Sequence[BaseSurvivalAdapter],
         event: Optional[numpy.ndarray],
         time: Optional[numpy.ndarray],
-    ) -> list[survival_modules.BaseSurvivalModule]:
+    ) -> list[BaseSurvivalModule]:
         r"""Construct each cause module from the outcomes of its own cause.
 
         Parameters
@@ -758,7 +770,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
         Returns
         -------
-        list of survcraft.survival_modules.BaseSurvivalModule
+        list of survcraft.survival.BaseSurvivalModule
             Fresh cause modules in cause order.
 
         Raises
@@ -818,7 +830,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
             grid = time_grid
         return torch.tensor(_validate_time_grid(grid, name="time_grid"))
 
-    module_class = survival_modules.CompetingRisksSurvivalModule
+    module_class = CompetingRisksSurvivalModule
     param_funcs = {
         "cause_modules": preprocess_cause_modules,
         "time_grid": preprocess_time_grid,
@@ -848,14 +860,14 @@ class TorchModel(torch.nn.Module):
     ----------
     input_module : torch.nn.Module
         Feature-to-raw-parameter map following :class:`BaseInputAdapter`.
-    survival_module : survcraft.survival_modules.BaseSurvivalModule
+    survival_module : survcraft.survival.BaseSurvivalModule
         Distribution module following :class:`BaseSurvivalAdapter`.
 
     Attributes
     ----------
     input_module : torch.nn.Module
         Registered feature map.
-    survival_module : survcraft.survival_modules.BaseSurvivalModule
+    survival_module : survcraft.survival.BaseSurvivalModule
         Registered distribution module.
 
     Notes
@@ -867,7 +879,7 @@ class TorchModel(torch.nn.Module):
     def __init__(
         self,
         input_module: Module,
-        survival_module: survival_modules.BaseSurvivalModule,
+        survival_module: BaseSurvivalModule,
     ) -> None:
         r"""Initialize the two registered modules.
 
@@ -995,7 +1007,7 @@ class TorchModel(torch.nn.Module):
         times : torch.Tensor, scalar, shape (n_times,) or (n_samples, m), optional
             Shared evaluation times for time-dependent modes, or per-sample
             times (row i for sample i); see
-            :class:`survcraft.survival_modules.BaseSurvivalModule`.
+            :class:`survcraft.survival.BaseSurvivalModule`.
         check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy for non-finite raw parameters and predictions.
 
@@ -1012,7 +1024,7 @@ class TorchModel(torch.nn.Module):
 
         See Also
         --------
-        survcraft.survival_modules.BaseSurvivalModule.forward : Mode validation.
+        survcraft.survival.BaseSurvivalModule.forward : Mode validation.
         """
         if check_divergence not in check_divergence_values:
             raise ValueError(f"unknown check_divergence policy: {check_divergence}")
@@ -1029,7 +1041,7 @@ class TorchModel(torch.nn.Module):
                     self._check_tensor(values, name=f"params[{name}]", context={"raw_params": params}, check_divergence=check_divergence)
             elif mode == "survival_and_density":
                 # a (survival, density, hazard) triple: check each element
-                for name, values in zip(survival_modules.JOINT_OUTPUTS, preds):
+                for name, values in zip(JOINT_OUTPUTS, preds):
                     self._check_tensor(values, name=f"{mode}[{name}]", times=times, context={"raw_params": params}, check_divergence=check_divergence)
             else:
                 self._check_tensor(preds, name=mode, times=times, context={"raw_params": params}, check_divergence=check_divergence)
@@ -1431,11 +1443,11 @@ class SurvivalEstimator(BaseEstimator):
         # single-risk models: drop the unit cause axis of the cause modes
         squeeze = getattr(self.model_.survival_module, "n_causes", 1) == 1
         def to_numpy(name, r):
-            if squeeze and name in survival_modules.CAUSE_MODES:
+            if squeeze and name in CAUSE_MODES:
                 r = r.squeeze(-1)
             return r.detach().cpu().numpy()
         if mode == "survival_and_density":
-            return tuple(to_numpy(name, r) for name, r in zip(survival_modules.JOINT_OUTPUTS, result))
+            return tuple(to_numpy(name, r) for name, r in zip(JOINT_OUTPUTS, result))
         return to_numpy(mode, result)
 
     def plot(self, X: numpy.ndarray, max_time: Optional[float] = None) -> None:

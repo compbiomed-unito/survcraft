@@ -14,7 +14,7 @@ from typing import Callable
 import abc
 import inspect
 
-from .survival_modules import safe_log  # re-exported: the floor of the default log modes
+from .numerics import safe_log  # re-exported: the floor of the default log modes
 
 __all__ = [
     "BrierLoss",
@@ -137,7 +137,7 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
     censoring) or integer cause codes (0 for right censoring, k >= 1 for
     cause k). The model implements :class:`survcraft.adapters.TorchModel`
     prediction modes, following the
-    :class:`survcraft.survival_modules.BaseSurvivalModule` contract: shared
+    :class:`survcraft.survival.BaseSurvivalModule` contract: shared
     time vectors give ``(n_samples, n_times, n_causes)`` for failure,
     density and hazard and ``(n_samples, n_times)`` for survival, with
     ``n_causes = 1`` for single-risk models; summaries give vectors.
@@ -521,7 +521,7 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
 
     The loss takes no logarithms itself: log-space formulas of the modules
     are used as they are. The default log modes are floored at
-    :math:`\log 10^{-12}` (:func:`survcraft.survival_modules.safe_log`), so a
+    :math:`\log 10^{-12}` (:func:`survcraft.numerics.safe_log`), so a
     zero or tiny probability is a large finite penalty with zero gradient,
     while NaN or infinities give a non-finite loss that the divergence
     policy reports. Empty groups contribute zero. No cumulative incidence
@@ -720,7 +720,7 @@ class ClassificationLoss(BaseSurvivalLoss):
     IPCW correction is applied. :class:`BCEBatchTimesLoss` evaluates its
     objective in log space instead, with a second model evaluation.
 
-    For :class:`survcraft.survival_modules.CompetingRisksSurvivalModule`
+    For :class:`survcraft.survival.CompetingRisksSurvivalModule`
     ``failure`` requires a numerical integration.
 
     The reduction is a mean over all informative (sample, time) pairs, not

@@ -1,7 +1,7 @@
 """Parity with the indexed density, including trainable breaks and compilation."""
 import pytest
 import torch
-from survcraft.survival_modules import StepExpSurvivalModule
+from survcraft.survival import StepExpSurvivalModule
 
 
 def indexed_density(module, p, times):

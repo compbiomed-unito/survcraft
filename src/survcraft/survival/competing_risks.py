@@ -1,21 +1,11 @@
-r"""Differentiable survival distributions and parameter transformations.
+r"""Competing risks from independent cause modules."""
 
-Notes
------
-A survival module maps unconstrained raw parameters to named distribution
-parameters and evaluates a selected quantity. See :class:`BaseSurvivalModule`
-for mode, shape, and device contracts. For nonnegative event time T,
-:math:`F(t)=P(T\leq t)`, :math:`S(t)=1-F(t)`, :math:`f(t)=F'(t)`, and
-:math:`h(t)=f(t)/S(t)`. Concrete docstrings describe numerical departures
-from these identities. Risk is a ranking score, with larger values
-indicating earlier events; it is implemented only by selected modules.
-"""
-
-import functools
-import math
-from typing import Callable, NamedTuple
 import torch
-from warnings import warn
+
+from .base import BaseSurvivalModule
+from .modes import TIME_MODES
+from .parameters import FreeParameter
+
 
 class CompetingRisksSurvivalModule(BaseSurvivalModule):
     r"""Combine independent cause modules into competing risks.
@@ -382,5 +372,3 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         start = d_cif.new_zeros(d_cif.shape[:-2] + (1, d_cif.shape[-1]))
         cif = torch.cat([start, torch.cumsum(d_cif, dim=-2)], dim=-2)
         return cif[..., times_idx, :]
-
-

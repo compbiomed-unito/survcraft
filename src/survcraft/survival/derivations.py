@@ -1,22 +1,12 @@
-r"""Differentiable survival distributions and parameter transformations.
+r"""Rules deriving the quantities a survival module does not implement directly."""
 
-Notes
------
-A survival module maps unconstrained raw parameters to named distribution
-parameters and evaluates a selected quantity. See :class:`BaseSurvivalModule`
-for mode, shape, and device contracts. For nonnegative event time T,
-:math:`F(t)=P(T\leq t)`, :math:`S(t)=1-F(t)`, :math:`f(t)=F'(t)`, and
-:math:`h(t)=f(t)/S(t)`. Concrete docstrings describe numerical departures
-from these identities. Risk is a ranking score, with larger values
-indicating earlier events; it is implemented only by selected modules.
-"""
-
-import functools
 import math
 from typing import Callable, NamedTuple
-import torch
-from warnings import warn
 
+import torch
+
+from ..numerics import log1mexp, safe_log, safe_log1m
+from .modes import JOINT_OUTPUTS, QUANTITIES
 
 
 # Derivation of the quantities a module does not implement directly.
@@ -25,6 +15,7 @@ from warnings import warn
 # one for single-risk modules; survival and log_survival are all-cause and have
 # none. Each rule computes a target from its inputs, and the rules of a target
 # are listed from the most to the least numerically stable.
+
 
 class Rule(NamedTuple):
     r"""One way of computing a quantity from others.

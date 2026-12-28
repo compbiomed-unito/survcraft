@@ -4,7 +4,7 @@ r"""Discovery, data preparation, and plotting support utilities.
 import numpy as np
 import torch
 import inspect
-from . import adapters, loss_modules, survival_modules
+from . import adapters, loss_modules
 
 def get_subclasses_in_module(module, base_class, include_abstract=False):
     r"""Find locally defined subclasses of a supplied base class.

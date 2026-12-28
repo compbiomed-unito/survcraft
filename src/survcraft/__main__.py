@@ -8,7 +8,7 @@ is implemented.
 """
 
 from . import adapters
-from . import survival_modules
+from . import survival
 from . import loss_modules
 from . import inputs
 import inspect
@@ -19,7 +19,7 @@ stuff = [
     ('Input adapters', adapters, adapters.BaseInputAdapter),
     ('Survival adapters', adapters, adapters.BaseSurvivalAdapter),
     ('Input modules', inputs, inputs.BaseInputModule),
-    ('Survival modules', survival_modules, survival_modules.BaseSurvivalModule),
+    ('Survival modules', survival, survival.BaseSurvivalModule),
     ('Loss modules', loss_modules, loss_modules.BaseSurvivalLoss),
 ]
 

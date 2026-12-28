@@ -4,7 +4,8 @@ import math
 import pytest
 import torch
 
-from survcraft import adapters as ad, loss_modules as lm, survival_modules as sm
+from survcraft import adapters as ad, loss_modules as lm, survival as sm
+from survcraft.survival.modes import TIME_MODES
 
 
 PATHS = {"cpu": False, "gpu": True}
@@ -63,7 +64,7 @@ class FixedProbabilities(sm.BaseSurvivalModule):
     """Use the raw parameter as survival and hazard, independent of time.
 
     Its log modes are the base defaults, so the loss sees their floor."""
-    per_sample_modes = sm.TIME_MODES
+    per_sample_modes = TIME_MODES
 
     def __init__(self):
         super().__init__([sm.FreeParameter("p")])

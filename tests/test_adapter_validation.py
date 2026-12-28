@@ -4,7 +4,8 @@ import torch
 from sklearn.base import clone
 
 from survcraft import adapters as ad
-from survcraft import survival_modules as sm
+from survcraft import survival as sm
+from survcraft.survival.modes import CAUSE_MODES
 
 
 COMPOSITE_ADAPTERS = [
@@ -125,7 +126,7 @@ def test_two_component_mixture_matches_weighted_baselines(sequence_class):
         first = baseline(mode, first_raw, t)
         second = baseline(mode, second_raw, t)
         w = weights if t is None else weights.unsqueeze(-1)
-        if mode in sm.CAUSE_MODES:
+        if mode in CAUSE_MODES:
             w = w.unsqueeze(-1)  # unit cause axis of single-risk modules
         expected = w[:, 0] * first + w[:, 1] * second
         torch.testing.assert_close(mixture(mode, mixture_raw, t), expected)
@@ -278,7 +279,7 @@ def test_predictor_rejects_simulation_only_adapters(options, path, entry_point):
 
 def test_divergence_report_with_per_sample_times():
     import torch
-    from survcraft import adapters as ad, survival_modules as sm
+    from survcraft import adapters as ad, survival as sm
     model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
     times = torch.tensor([[0.5, 0.7], [1.5, 1.7], [2.5, 2.7]])
     preds = torch.ones(3, 2, 2)  # per-sample times with a cause axis

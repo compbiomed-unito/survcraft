@@ -5,7 +5,11 @@ import warnings
 import pytest
 import torch
 
-from survcraft import survival_modules as sm
+from survcraft import survival as sm
+from survcraft.numerics import log1mexp, safe_log
+from survcraft.survival.derivations import DERIVATIONS, _resolve
+from survcraft.survival.modes import CAUSE_MODES, JOINT_OUTPUTS, QUANTITIES
+from survcraft.survival.modes import TIME_MODES as MODULE_TIME_MODES
 from survcraft.util import get_subclasses_in_module
 
 
@@ -73,7 +77,7 @@ def build_module(module_cls):
 
 def cause_axis(module, mode):
     # failure, density and hazard carry a trailing cause axis, unit for single-risk modules
-    return (module.n_causes,) if mode in sm.CAUSE_MODES else ()
+    return (module.n_causes,) if mode in CAUSE_MODES else ()
 
 
 def assert_time_mode_contract(module, mode):
@@ -164,7 +168,7 @@ PER_SAMPLE_TIMES = torch.tensor([[0.3, 1.2], [0.7, 0.1], [1.9, 0.5], [0.05, 2.5]
 
 
 @pytest.mark.parametrize("module_cls", MANUAL_MODULE_CLASSES, ids=module_id)
-@pytest.mark.parametrize("mode", sorted(sm.TIME_MODES))
+@pytest.mark.parametrize("mode", sorted(MODULE_TIME_MODES))
 def test_per_sample_times_match_shared_time_matrix(module_cls, mode):
     # Row i of per-sample times evaluates sample i only: it must equal the
     # (sample i, own times) entries of the shared-vector matrix, whether the
@@ -177,8 +181,8 @@ def test_per_sample_times_match_shared_time_matrix(module_cls, mode):
     actual = module(mode, raw, PER_SAMPLE_TIMES)
     # "survival_and_density" returns a triple: compare each element
     if mode == "survival_and_density":
-        assert isinstance(actual, tuple) and len(actual) == len(sm.JOINT_OUTPUTS)
-        names = sm.JOINT_OUTPUTS
+        assert isinstance(actual, tuple) and len(actual) == len(JOINT_OUTPUTS)
+        names = JOINT_OUTPUTS
     else:
         shared, actual, names = (shared,), (actual,), (mode,)
     for s, a, name in zip(shared, actual, names):
@@ -197,7 +201,7 @@ def test_survival_and_density_matches_separate_modes(module_cls):
     raw = torch.randn(n, module.get_param_number(), dtype=torch.float64) * 0.5
     for times in (PER_SAMPLE_TIMES.reshape(-1), PER_SAMPLE_TIMES, torch.tensor(0.8, dtype=torch.float64)):
         joint = module("survival_and_density", raw, times)
-        for name, value in zip(sm.JOINT_OUTPUTS, joint):
+        for name, value in zip(JOINT_OUTPUTS, joint):
             torch.testing.assert_close(value, module(name, raw, times), equal_nan=True)
 
 
@@ -207,7 +211,7 @@ def test_forward_adds_the_unit_cause_axis_of_single_risk_modules(module_cls):
     raw = torch.zeros(3, module.get_param_number())
     for mode in TIME_MODES:
         native = module._evaluate(mode, raw, VECTOR_TIMES)
-        if module.n_causes == 1 and mode in sm.CAUSE_MODES:
+        if module.n_causes == 1 and mode in CAUSE_MODES:
             assert native.shape == (3, len(VECTOR_TIMES))
             torch.testing.assert_close(module(mode, raw, VECTOR_TIMES), native.unsqueeze(-1), equal_nan=True)
         else:
@@ -231,7 +235,7 @@ def test_log_modes_are_logarithms_of_their_modes(module_cls):
             above_floor = plain > 1e-12
             torch.testing.assert_close(torch.exp(log[above_floor]), plain[above_floor])
             if plan.get("log_" + mode) is not None and plan["log_" + mode].inputs == (mode,):
-                torch.testing.assert_close(log, sm.safe_log(plain))
+                torch.testing.assert_close(log, safe_log(plain))
         if plan.get("log_hazard") is not None and plan["log_hazard"].inputs == ("log_density", "log_survival"):
             log_survival = module("log_survival", raw, times).unsqueeze(-1)
             torch.testing.assert_close(module("log_hazard", raw, times),
@@ -274,12 +278,12 @@ def test_per_sample_times_need_one_row_per_sample():
 
 def test_log1mexp_matches_the_direct_formula_and_keeps_gradients_finite():
     x = torch.tensor([-1e-10, -1e-3, -0.5, -0.7, -5.0, -50.0], dtype=torch.float64, requires_grad=True)
-    out = sm.log1mexp(x)
+    out = log1mexp(x)
     torch.testing.assert_close(out, torch.log(-torch.expm1(x)))
     out.sum().backward()
     assert torch.isfinite(x.grad).all()
     zero = torch.tensor(0.0, requires_grad=True)
-    out = sm.log1mexp(zero)
+    out = log1mexp(zero)
     assert out == -torch.inf
     out.backward()
     assert zero.grad == 0
@@ -366,7 +370,7 @@ EXPONENTIAL_FORMULAS = {
     "survival": lambda l, t: torch.exp(-l * t),
     "density": lambda l, t: l * torch.exp(-l * t),
     "hazard": lambda l, t: l * torch.ones_like(t),
-    "log_failure": lambda l, t: sm.log1mexp(-l * t),
+    "log_failure": lambda l, t: log1mexp(-l * t),
     "log_survival": lambda l, t: -l * t,
     "log_density": lambda l, t: torch.log(l) - l * t,
     "log_hazard": lambda l, t: torch.log(l) * torch.ones_like(t),
@@ -385,7 +389,7 @@ def exponential_from(*direct, **class_attributes):
 
 
 def test_derivation_plans_for_representative_direct_sets():
-    both = sm.DERIVATIONS["log_survival"][0].doc
+    both = DERIVATIONS["log_survival"][0].doc
     cases = [
         ({"failure", "density"}, True, {
             "survival": "1 - sum(failure)", "log_survival": "safe_log1m(sum(failure))",
@@ -399,10 +403,10 @@ def test_derivation_plans_for_representative_direct_sets():
         ({"survival", "failure", "density"}, True, {"log_survival": both}),
     ]
     for direct, single_cause, expected in cases:
-        plan = sm._resolve(frozenset(direct), {}, single_cause)
+        plan = _resolve(frozenset(direct), {}, single_cause)
         assert {target: plan[target].doc for target in expected} == expected
     # the survival family identifies the failure only with a single cause
-    assert "failure" not in sm._resolve(frozenset({"survival", "log_survival", "hazard", "log_hazard"}), {}, False)
+    assert "failure" not in _resolve(frozenset({"survival", "log_survival", "hazard", "log_hazard"}), {}, False)
     plan = sm.CompetingRisksSurvivalModule._plans[False]
     assert plan["log_failure"].doc == "safe_log(failure)"
     assert plan["log_density"].doc == "log_hazard + log_survival"
@@ -417,17 +421,17 @@ def test_derived_quantities_match_their_analytic_values(direct):
     raw = torch.tensor([[0.3], [1.2]], dtype=torch.float64)
     rate = module("params", raw)["rate"]
     times = torch.tensor([0.1, 1.0, 5.0], dtype=torch.float64)
-    for mode in sm.QUANTITIES:
+    for mode in QUANTITIES:
         torch.testing.assert_close(module._evaluate(mode, raw, times), EXPONENTIAL_FORMULAS[mode](rate, times))
 
 
 def test_plans_are_acyclic_and_complete_for_every_direct_set():
     failures, survivals = {"failure", "log_failure"}, {"survival", "log_survival"}
     densities = {"density", "log_density", "hazard", "log_hazard"}
-    for size in range(len(sm.QUANTITIES) + 1):
-        for direct in map(frozenset, itertools.combinations(sm.QUANTITIES, size)):
+    for size in range(len(QUANTITIES) + 1):
+        for direct in map(frozenset, itertools.combinations(QUANTITIES, size)):
             for single_cause in (True, False):
-                plan = sm._resolve(direct, {}, single_cause)
+                plan = _resolve(direct, {}, single_cause)
 
                 def depth(q, chain=()):
                     assert q not in chain, f"cycle {chain + (q,)} for {sorted(direct)}"
@@ -437,7 +441,7 @@ def test_plans_are_acyclic_and_complete_for_every_direct_set():
                     depth(target)
                 identified = direct & failures or (single_cause and direct & survivals)
                 if identified and direct & densities:
-                    assert direct | plan.keys() == set(sm.QUANTITIES)
+                    assert direct | plan.keys() == set(QUANTITIES)
 
 
 def test_unreachable_quantities_raise_not_implemented():
@@ -453,7 +457,7 @@ def test_derived_modes_accept_per_sample_times_exactly_when_their_direct_inputs_
     assert {"failure", "survival", "log_failure", "log_survival"} <= modes
     assert not modes & {"density", "hazard", "log_density", "log_hazard", "survival_and_density"}
     assert sm.StepExpSurvivalModule._per_sample[True] == frozenset()
-    assert sm.CompetingRisksSurvivalModule._per_sample[False] == sm.TIME_MODES - {"failure", "log_failure"}
+    assert sm.CompetingRisksSurvivalModule._per_sample[False] == MODULE_TIME_MODES - {"failure", "log_failure"}
 
 
 def test_routes_choose_another_rule_of_the_table():
@@ -467,7 +471,7 @@ def test_routes_choose_another_rule_of_the_table():
     assert "log_failure <- safe_log(failure)" in Routed.explain_derivations()
     assert Child._plans[True]["log_failure"].doc == "safe_log(failure)"
     module, raw, times = Routed().double(), torch.randn(3, 1, dtype=torch.float64), VECTOR_TIMES.double()
-    torch.testing.assert_close(module("log_failure", raw, times), sm.safe_log(module("failure", raw, times)))
+    torch.testing.assert_close(module("log_failure", raw, times), safe_log(module("failure", raw, times)))
 
 
 def test_invalid_routes_raise_when_the_class_is_created():
@@ -555,7 +559,7 @@ GRADIENT_TIMES = torch.tensor([0.0, 1e-6, 0.5, 3.0, 50.0, 1e4])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_derived_modes_have_finite_gradients_at_zero_and_in_the_tails(module_cls, dtype):
     module = build_module(module_cls).to(dtype)
-    for mode in set(sm.QUANTITIES) - module._direct:
+    for mode in set(QUANTITIES) - module._direct:
         raw = (torch.randn(3, module.get_param_number(), generator=torch.Generator().manual_seed(0)) * 0.5)
         raw = raw.to(dtype).requires_grad_()
         out = module(mode, raw, GRADIENT_TIMES.to(dtype))

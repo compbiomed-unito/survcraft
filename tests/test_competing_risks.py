@@ -4,7 +4,8 @@ import torch
 
 from survcraft import adapters as ad
 from survcraft import loss_modules as lm
-from survcraft import survival_modules as sm
+from survcraft import survival as sm
+from survcraft.survival.modes import CAUSE_MODES
 
 
 DEFAULT_GRID = object()
@@ -23,7 +24,7 @@ def random_raw(module, n=6, dtype=torch.float32):
 def cause_module_outputs(module, mode, raw, times):
     # (n, T, K): the given mode of each cause module, evaluated on its own
     params = module.preprocess_params(raw)
-    return torch.stack([m(mode, params[name], times)[..., 0] if mode in sm.CAUSE_MODES else m(mode, params[name], times)
+    return torch.stack([m(mode, params[name], times)[..., 0] if mode in CAUSE_MODES else m(mode, params[name], times)
                         for name, m in module.cause_modules.items()], dim=-1)
 
 

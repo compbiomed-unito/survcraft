@@ -1,21 +1,13 @@
-r"""Differentiable survival distributions and parameter transformations.
+r"""Lévy survival distribution."""
 
-Notes
------
-A survival module maps unconstrained raw parameters to named distribution
-parameters and evaluates a selected quantity. See :class:`BaseSurvivalModule`
-for mode, shape, and device contracts. For nonnegative event time T,
-:math:`F(t)=P(T\leq t)`, :math:`S(t)=1-F(t)`, :math:`f(t)=F'(t)`, and
-:math:`h(t)=f(t)/S(t)`. Concrete docstrings describe numerical departures
-from these identities. Risk is a ranking score, with larger values
-indicating earlier events; it is implemented only by selected modules.
-"""
-
-import functools
 import math
-from typing import Callable, NamedTuple
+
 import torch
-from warnings import warn
+
+from .base import BaseSurvivalModule
+from .modes import TIME_MODES
+from .parameters import PositiveParameter
+
 
 class LevySurvivalModule(BaseSurvivalModule):
     r"""Model a zero-location Lévy first-passage distribution.
@@ -275,4 +267,3 @@ class LevySurvivalModule(BaseSurvivalModule):
         log_density = (torch.log(D * x0) - torch.square(a) - torch.log(2 * self.sqrt_pi)
                        - 1.5 * torch.log(D * safe_times))
         return log_density.masked_fill(~positive, float("-inf"))
-

@@ -3,7 +3,8 @@ import pytest
 import torch
 
 from survcraft import adapters as ad
-from survcraft import survival_modules as sm
+from survcraft import survival as sm
+from survcraft.numerics import log1mexp
 from survcraft.loss_modules import BCEBatchTimesLoss
 
 
@@ -95,7 +96,7 @@ def test_weibull_log_failure_is_exact_where_the_power_underflows(dtype):
     torch.testing.assert_close(out.double(), expected, **tolerance)
     if dtype == torch.float32:
         # log1mexp(log_survival), the generic derivation, is -inf there
-        assert torch.isneginf(sm.log1mexp(module("log_survival", raw, times))).any()
+        assert torch.isneginf(log1mexp(module("log_survival", raw, times))).any()
     out.sum().backward()
     assert torch.isfinite(raw.grad).all()
 

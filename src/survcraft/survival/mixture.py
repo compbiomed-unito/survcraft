@@ -1,21 +1,12 @@
-r"""Differentiable survival distributions and parameter transformations.
+r"""Finite mixture of survival modules."""
 
-Notes
------
-A survival module maps unconstrained raw parameters to named distribution
-parameters and evaluates a selected quantity. See :class:`BaseSurvivalModule`
-for mode, shape, and device contracts. For nonnegative event time T,
-:math:`F(t)=P(T\leq t)`, :math:`S(t)=1-F(t)`, :math:`f(t)=F'(t)`, and
-:math:`h(t)=f(t)/S(t)`. Concrete docstrings describe numerical departures
-from these identities. Risk is a ranking score, with larger values
-indicating earlier events; it is implemented only by selected modules.
-"""
-
-import functools
-import math
-from typing import Callable, NamedTuple
 import torch
-from warnings import warn
+
+from ..numerics import safe_log
+from .base import BaseSurvivalModule
+from .modes import TIME_MODES
+from .parameters import FreeParameter, SoftmaxParameter
+
 
 class MixtureSurvivalModule(BaseSurvivalModule):
     r"""Mix component distributions with feature-dependent softmax weights.
@@ -291,5 +282,3 @@ class MixtureSurvivalModule(BaseSurvivalModule):
     # def median_time(self, params):
     # FIXME check if this is correct, I do not think that the mixture median is the average of the medians!
     #    return self._average_baselines("median_time", params)
-
-
