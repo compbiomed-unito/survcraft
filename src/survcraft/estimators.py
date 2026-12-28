@@ -45,9 +45,6 @@ import warnings
 import math
 import functools
 
-
-CheckDivergence = Literal["warn", "raise", "no"]
-TensorPrediction = Union[Tensor, dict[str, Tensor]]
 ArrayPrediction = Union[numpy.ndarray, dict[str, numpy.ndarray]]
 Method = TypeVar("Method", bound=Callable[..., Any])
 
