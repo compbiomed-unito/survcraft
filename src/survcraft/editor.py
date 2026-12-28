@@ -3,8 +3,8 @@ r"""Assemble survival predictors visually in a notebook.
 Notes
 -----
 :func:`edit_model` shows a data-flow diagram, built with ``anywidget``, in
-which an input adapter, a survival adapter (a box that may contain nested
-survival adapters) and a sum of losses are assembled from left to right into
+which an input builder, a survival builder (a box that may contain nested
+survival builders) and a sum of losses are assembled from left to right into
 a :class:`survcraft.estimators.SurvivalPredictor`. Lines carry the widths of
 the raw parameter vectors exchanged by the modules. Install it with
 ``pip install "survcraft[editor]"``; the page uses no external resources.
@@ -33,7 +33,7 @@ import torch
 import traitlets
 
 from . import util
-from .builders.survival import BaseSurvivalAdapter
+from .builders.survival import BaseSurvivalBuilder
 from .estimators import SurvivalPredictor
 from .losses.base import LinearCombinationLoss
 
@@ -88,10 +88,10 @@ def _describe_hint(hint):
         return "int_list", extra
     if origin is collections.abc.Callable:
         return "activation", dict(extra, choices=_activation_names())
-    if isinstance(hint, type) and issubclass(hint, BaseSurvivalAdapter):
+    if isinstance(hint, type) and issubclass(hint, BaseSurvivalBuilder):
         return "slot", extra
     if origin in (collections.abc.Sequence, list) and isinstance(args[0], type) \
-            and issubclass(args[0], BaseSurvivalAdapter):
+            and issubclass(args[0], BaseSurvivalBuilder):
         return "slot_list", extra
     return "json", extra
 
@@ -123,8 +123,8 @@ def _constructor_params(cls):
 @functools.lru_cache(maxsize=None)
 def _registry():
     registry = {"SurvivalPredictor": (SurvivalPredictor, "predictor")}
-    registry.update({c.__name__: (c, "input") for c in util.get_input_adapters()})
-    registry.update({c.__name__: (c, "survival") for c in util.get_survival_adapters()})
+    registry.update({c.__name__: (c, "input") for c in util.get_input_builders()})
+    registry.update({c.__name__: (c, "survival") for c in util.get_survival_builders()})
     registry.update({
         c.__name__: (c, "loss") for c in util.get_loss_modules()
         if c is not LinearCombinationLoss
@@ -174,9 +174,9 @@ def catalog():
 
     Notes
     -----
-    Classes are discovered with :func:`survcraft.util.get_input_adapters`,
-    :func:`survcraft.util.get_survival_adapters` and
-    :func:`survcraft.util.get_loss_modules`; simulation-only adapters and
+    Classes are discovered with :func:`survcraft.util.get_input_builders`,
+    :func:`survcraft.util.get_survival_builders` and
+    :func:`survcraft.util.get_loss_modules`; simulation-only builders and
     :class:`survcraft.losses.LinearCombinationLoss` are left out.
     """
     entries = copy.deepcopy(_catalog())
@@ -273,7 +273,7 @@ def to_spec(model):
         If model is not a SurvivalPredictor.
     ValueError
         If it uses a class or a parameter value the editor cannot represent,
-        such as a user-defined adapter or a custom activation.
+        such as a user-defined builder or a custom activation.
     """
     if not isinstance(model, SurvivalPredictor):
         raise TypeError(f"expected a SurvivalPredictor, got {type(model).__name__}")
@@ -302,7 +302,7 @@ def from_spec(spec):
     Returns
     -------
     object
-        The predictor, adapter or loss described by the node. A predictor
+        The predictor, builder or loss described by the node. A predictor
         loss with several terms is built as ``c1 * loss1 + c2 * loss2 ...``;
         unit coefficients are omitted.
 
@@ -407,8 +407,8 @@ def _survival_interfaces(node, path, out):
                 child_path = f"{path}/{s['name']}" + (f"/{i}" if s["list"] else "")
                 _survival_interfaces(child, child_path, out)
     try:
-        adapter = from_spec(node)
-        module = adapter.get_module(None, None)
+        builder = from_spec(node)
+        module = builder.get_module(None, None)
     except Exception:
         return  # incomplete or invalid: widths stay unknown
     info["width"], info["causes"] = module.get_param_number(), module.n_causes
@@ -421,7 +421,7 @@ def _survival_interfaces(node, path, out):
             for i, n in enumerate(passed_on):
                 info["feeds"][f"{path}/{s['name']}/{i}"] = {"source": "input", "width": n}
         else:  # e.g. a PH/AFT baseline: driven by parameters of the module itself
-            fixed = getattr(adapter, f"{s['name']}_params", None) is not None
+            fixed = getattr(builder, f"{s['name']}_params", None) is not None
             info["feeds"][f"{path}/{s['name']}"] = {
                 "source": "fixed" if fixed else "trainable",
                 "width": getattr(module, s["name"]).get_param_number(),
@@ -559,8 +559,8 @@ def edit_model(model=None, on_save=None, n_features=None):
 
     Notes
     -----
-    Data flows from left to right: features into the input adapter, raw
-    parameters into the survival adapter, and the predicted distribution
+    Data flows from left to right: features into the input builder, raw
+    parameters into the survival builder, and the predicted distribution
     into the losses, which are summed with their coefficients. Container
     modules (mixtures, competing risks, proportional hazards, accelerated
     failure time) hold their components. Empty slots and the buttons on each

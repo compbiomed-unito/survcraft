@@ -3,24 +3,24 @@ import pytest
 import torch
 
 from survcraft.builders import (
-    AcceleratedFailureTimeSurvivalAdapter,
-    CompetingRisksSurvivalAdapter,
-    ExponentialSurvivalAdapter,
-    FeedForwardNetAdapter,
-    LevySurvivalAdapter,
-    MixtureSurvivalAdapter,
-    ProportionalHazardSurvivalAdapter,
-    StepExpSurvivalAdapter,
-    WeibullSurvivalAdapter,
+    AcceleratedFailureTimeSurvivalBuilder,
+    CompetingRisksSurvivalBuilder,
+    ExponentialSurvivalBuilder,
+    FeedForwardNetBuilder,
+    LevySurvivalBuilder,
+    MixtureSurvivalBuilder,
+    ProportionalHazardSurvivalBuilder,
+    StepExpSurvivalBuilder,
+    WeibullSurvivalBuilder,
 )
 from survcraft.estimators import SurvivalPredictor
 from survcraft import losses as lm
-from survcraft.util import get_loss_modules, get_input_adapters, get_survival_adapters
+from survcraft.util import get_loss_modules, get_input_builders, get_survival_builders
 
 
 def build_predictor(survival, loss):
     return SurvivalPredictor(
-        input=FeedForwardNetAdapter(hidden_sizes=[16]),
+        input=FeedForwardNetBuilder(hidden_sizes=[16]),
         survival=survival,
         loss=loss,
         epochs=4,
@@ -32,7 +32,7 @@ def build_predictor(survival, loss):
 
 def test_predictor_fit_and_predict_core_modes_on_reference_data(whas500_data):
     predictor = build_predictor(
-        survival=StepExpSurvivalAdapter(breaks=8),
+        survival=StepExpSurvivalBuilder(breaks=8),
         loss=lm.BrierLoss(),
     )
     predictor.fit(whas500_data["X_train"], whas500_data["y_train"])
@@ -55,7 +55,7 @@ def test_simulated_targets_can_roundtrip_through_predictor(simulated_dataset):
     assert (~y["event"]).any()
 
     predictor = build_predictor(
-        survival=WeibullSurvivalAdapter(),
+        survival=WeibullSurvivalBuilder(),
         loss=lm.BrierLoss(),
     )
     predictor.fit(X, y)
@@ -66,28 +66,28 @@ def test_simulated_targets_can_roundtrip_through_predictor(simulated_dataset):
 
 
 def module_id(module_cls):
-    return module_cls.__name__.removesuffix("Adapter").removesuffix("Loss")
+    return module_cls.__name__.removesuffix("Builder").removesuffix("Loss")
 
 
 def build_discovered_input(input_cls):
-    if input_cls is FeedForwardNetAdapter:
+    if input_cls is FeedForwardNetBuilder:
         return input_cls(hidden_sizes=[4])
     return input_cls()
 
 
 def build_discovered_survival(survival_cls):
-    if survival_cls is ProportionalHazardSurvivalAdapter:
-        return survival_cls(baseline=ExponentialSurvivalAdapter())
-    if survival_cls is AcceleratedFailureTimeSurvivalAdapter:
-        return survival_cls(baseline=ExponentialSurvivalAdapter())
-    if survival_cls is MixtureSurvivalAdapter:
+    if survival_cls is ProportionalHazardSurvivalBuilder:
+        return survival_cls(baseline=ExponentialSurvivalBuilder())
+    if survival_cls is AcceleratedFailureTimeSurvivalBuilder:
+        return survival_cls(baseline=ExponentialSurvivalBuilder())
+    if survival_cls is MixtureSurvivalBuilder:
         return survival_cls(
             baselines=[
-                ExponentialSurvivalAdapter(),
-                WeibullSurvivalAdapter(),
+                ExponentialSurvivalBuilder(),
+                WeibullSurvivalBuilder(),
             ]
         )
-    if survival_cls is StepExpSurvivalAdapter:
+    if survival_cls is StepExpSurvivalBuilder:
         return survival_cls(breaks=3)
     return survival_cls()
 
@@ -105,14 +105,14 @@ def build_discovered_loss(loss_cls):
 
 
 EXPECTED_INCOMPATIBLE_COMBINATIONS = {
-    (LevySurvivalAdapter, lm.SquaredLoss),
-    (ProportionalHazardSurvivalAdapter, lm.SquaredLoss),
-    (CompetingRisksSurvivalAdapter, lm.SquaredLoss),
+    (LevySurvivalBuilder, lm.SquaredLoss),
+    (ProportionalHazardSurvivalBuilder, lm.SquaredLoss),
+    (CompetingRisksSurvivalBuilder, lm.SquaredLoss),
 }
 
 
-@pytest.mark.parametrize("input_cls", get_input_adapters(include_simulation=False), ids=module_id)
-@pytest.mark.parametrize("survival_cls", get_survival_adapters(include_simulation=False), ids=module_id)
+@pytest.mark.parametrize("input_cls", get_input_builders(include_simulation=False), ids=module_id)
+@pytest.mark.parametrize("survival_cls", get_survival_builders(include_simulation=False), ids=module_id)
 @pytest.mark.parametrize("loss_cls", get_loss_modules(), ids=module_id)
 def test_predictor_fit_and_predict_with_all_discovered_trainable_modules(
     input_cls,

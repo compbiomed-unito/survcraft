@@ -15,25 +15,25 @@ from ..inputs.linear_function import LinearFunctionInputModule
 
 
 # Input modules
-class BaseInputAdapter(BaseEstimator, ABC):
+class BaseInputBuilder(BaseEstimator, ABC):
     r"""Construct input modules from scikit-learn estimator parameters.
 
     Attributes
     ----------
     module_class : type of torch.nn.Module
-        Constructor supplied by each concrete adapter.
+        Constructor supplied by each concrete builder.
     simulation_only : bool, default=False
-        Class attribute. If True, the adapter is intended for simulation and
+        Class attribute. If True, the builder is intended for simulation and
         is rejected by :class:`SurvivalPredictor` when training.
 
     Notes
     -----
     ``get_module(d, p)`` constructs a fresh module using ``input_size=d``,
-    ``output_size=p``, and the adapter parameters from ``get_params()``. Its
+    ``output_size=p``, and the builder parameters from ``get_params()``. Its
     forward method maps float32 features of shape ``(n_samples, d)`` to
     unconstrained distribution parameters of shape ``(n_samples, p)``.
     Construction does not fit the module or move it to an estimator device;
-    :class:`SurvivalEstimator` moves the assembled model. Adapter instances
+    :class:`SurvivalEstimator` moves the assembled model. Builder instances
     expose scikit-learn ``get_params`` and ``set_params``.
     """
     @property
@@ -44,7 +44,7 @@ class BaseInputAdapter(BaseEstimator, ABC):
         Returns
         -------
         type of torch.nn.Module
-            Constructor accepting feature and parameter widths and adapter options.
+            Constructor accepting feature and parameter widths and builder options.
         """
         raise NotImplementedError
     simulation_only: ClassVar[bool] = False
@@ -62,7 +62,7 @@ class BaseInputAdapter(BaseEstimator, ABC):
         Returns
         -------
         torch.nn.Module
-            Newly constructed module following the :class:`BaseInputAdapter` contract.
+            Newly constructed module following the :class:`BaseInputBuilder` contract.
         """
         return self.module_class(
             input_size=input_size, output_size=output_size, **self.get_params()
@@ -70,7 +70,7 @@ class BaseInputAdapter(BaseEstimator, ABC):
 
 
 @dataclass
-class LinearFunctionInputAdapter(BaseInputAdapter):
+class LinearFunctionInputBuilder(BaseInputBuilder):
     r"""Build a fixed affine feature map.
 
     Parameters
@@ -89,12 +89,12 @@ class LinearFunctionInputAdapter(BaseInputAdapter):
     Attributes
     ----------
     simulation_only : bool
-        True; this adapter supports simulation with :class:`SurvivalSimulator`
+        True; this builder supports simulation with :class:`SurvivalSimulator`
         and cannot be used to train a :class:`SurvivalPredictor`.
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseInputAdapter`. The output
+    Uses the construction contract in :class:`BaseInputBuilder`. The output
     is ``X @ W + shift``; weights are buffers, not trainable parameters.
 
     See Also
@@ -112,7 +112,7 @@ class LinearFunctionInputAdapter(BaseInputAdapter):
 
 
 @dataclass
-class FeedForwardNetAdapter(BaseInputAdapter):
+class FeedForwardNetBuilder(BaseInputBuilder):
     r"""Build a trainable feed-forward feature map.
 
     Parameters
@@ -130,7 +130,7 @@ class FeedForwardNetAdapter(BaseInputAdapter):
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseInputAdapter`. Output
+    Uses the construction contract in :class:`BaseInputBuilder`. Output
     values are raw parameters; distribution constraints are applied later
     by the survival module.
 

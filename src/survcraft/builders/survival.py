@@ -29,19 +29,19 @@ from ..survival.weibull import WeibullSurvivalModule
 
 
 #####################
-# Survival adapters #
+# Survival builders #
 #####################
 
 
-class BaseSurvivalAdapter(BaseEstimator, ABC):
+class BaseSurvivalBuilder(BaseEstimator, ABC):
     r"""Construct survival modules, optionally using observed outcomes.
 
     Attributes
     ----------
     module_class : type of survcraft.survival.BaseSurvivalModule
-        Constructor supplied by concrete adapters.
+        Constructor supplied by concrete builders.
     simulation_only : bool, default=False
-        Class attribute. If True, the adapter is intended for simulation and
+        Class attribute. If True, the builder is intended for simulation and
         is rejected by :class:`SurvivalPredictor` when training, including
         when used as a nested baseline or mixture component.
     param_funcs : dict of str to callable
@@ -51,7 +51,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
     -----
     ``get_module`` validates paired outcome vectors, transforms constructor
     parameters from ``get_params(deep=False)``, and creates a fresh module.
-    The input adapter uses its ``get_param_number()`` as the output width.
+    The input builder uses its ``get_param_number()`` as the output width.
     See :class:`survcraft.survival.BaseSurvivalModule` for raw and
     processed parameter shapes and prediction modes. Construction neither
     fits the module nor moves it to a device. Outcomes are boolean event
@@ -59,8 +59,8 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
     event of cause k), and finite nonnegative times; both may be omitted for
     simulation. Unless ``competing_events`` is True, integer codes are
     collapsed to the all-cause indicator ``event > 0`` before preprocessing.
-    Outcome-dependent adapters then use their documented fallbacks. Nested
-    adapters are recursively constructed by ``param_funcs``.
+    Outcome-dependent builders then use their documented fallbacks. Nested
+    builders are recursively constructed by ``param_funcs``.
     """
     @property
     @abstractmethod
@@ -70,7 +70,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
         Returns
         -------
         type of survcraft.survival.BaseSurvivalModule
-            Constructor accepting transformed adapter parameters.
+            Constructor accepting transformed builder parameters.
         """
         raise NotImplementedError
 
@@ -101,7 +101,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
         Returns
         -------
         survcraft.survival.BaseSurvivalModule
-            Module following the :class:`BaseSurvivalAdapter` construction contract.
+            Module following the :class:`BaseSurvivalBuilder` construction contract.
 
         Raises
         ------
@@ -118,7 +118,7 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
             if not _is_valid_event(event):
                 raise ValueError("event must be a boolean array or nonnegative integer cause codes")
             if not self.competing_events:
-                # single-risk adapters see any cause as an event
+                # single-risk builders see any cause as an event
                 event = event > 0
             if (
                 time.dtype.kind not in "iuf"
@@ -133,58 +133,58 @@ class BaseSurvivalAdapter(BaseEstimator, ABC):
         return self.module_class(**params)
 
 
-class ExponentialSurvivalAdapter(BaseSurvivalAdapter):
+class ExponentialSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a rate-parameterized exponential survival module.
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseSurvivalAdapter` and the
+    Uses the construction contract in :class:`BaseSurvivalBuilder` and the
     parameterization and formulas in
     :class:`survcraft.survival.ExponentialSurvivalModule`.
     """
     module_class = ExponentialSurvivalModule
 
 
-class WeibullSurvivalAdapter(BaseSurvivalAdapter):
+class WeibullSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a Weibull survival module.
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseSurvivalAdapter` and the
+    Uses the construction contract in :class:`BaseSurvivalBuilder` and the
     parameterization and formulas in
     :class:`survcraft.survival.WeibullSurvivalModule`.
     """
     module_class = WeibullSurvivalModule
 
 
-class LogNormalSurvivalAdapter(BaseSurvivalAdapter):
+class LogNormalSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a log-normal survival module.
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseSurvivalAdapter` and the
+    Uses the construction contract in :class:`BaseSurvivalBuilder` and the
     parameterization and formulas in
     :class:`survcraft.survival.LogNormalSurvivalModule`.
     """
     module_class = LogNormalSurvivalModule
 
-class LevySurvivalAdapter(BaseSurvivalAdapter):
+class LevySurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a Lévy first-passage survival module.
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseSurvivalAdapter` and the
+    Uses the construction contract in :class:`BaseSurvivalBuilder` and the
     parameterization and formulas in
     :class:`survcraft.survival.LevySurvivalModule`.
     """
     module_class = LevySurvivalModule
     
-class InverseGaussianSurvivalAdapter(BaseSurvivalAdapter):
+class InverseGaussianSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a inverse-Gaussian first-passage survival module.
 
     Notes
     -----
-    Uses the construction contract in :class:`BaseSurvivalAdapter` and the
+    Uses the construction contract in :class:`BaseSurvivalBuilder` and the
     parameterization and formulas in
     :class:`survcraft.survival.InverseGaussianSurvivalModule`.
     """
@@ -192,7 +192,7 @@ class InverseGaussianSurvivalAdapter(BaseSurvivalAdapter):
 
 
 @dataclass
-class FractalNoiseSurvivalAdapter(BaseSurvivalAdapter):
+class FractalNoiseSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a random interpolated survival profile for simulation.
 
     Parameters
@@ -207,12 +207,12 @@ class FractalNoiseSurvivalAdapter(BaseSurvivalAdapter):
     Attributes
     ----------
     simulation_only : bool
-        True; this adapter supports simulation with :class:`SurvivalSimulator`
+        True; this builder supports simulation with :class:`SurvivalSimulator`
         and cannot be used to train a :class:`SurvivalPredictor`.
 
     Notes
     -----
-    Uses :class:`BaseSurvivalAdapter`. This module has no trainable raw
+    Uses :class:`BaseSurvivalBuilder`. This module has no trainable raw
     parameters and uses NumPy interpolation; see the numerical and device
     limitations in :class:`survcraft.survival.FractalNoiseSurvivalModule`.
     """
@@ -225,7 +225,7 @@ class FractalNoiseSurvivalAdapter(BaseSurvivalAdapter):
 
 
 @dataclass
-class StepExpSurvivalAdapter(BaseSurvivalAdapter):
+class StepExpSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a piecewise constant density with an exponential tail.
 
     Parameters
@@ -248,7 +248,7 @@ class StepExpSurvivalAdapter(BaseSurvivalAdapter):
 
     Notes
     -----
-    Uses :class:`BaseSurvivalAdapter`. An integer ``b`` requests quantiles
+    Uses :class:`BaseSurvivalBuilder`. An integer ``b`` requests quantiles
     ``arange(b) / b`` of observed event times; the first break is set to zero
     and duplicates are removed. Without outcomes the grid is ``arange(b)/b``.
     This describes a piecewise constant *density*, not a piecewise constant
@@ -269,7 +269,7 @@ class StepExpSurvivalAdapter(BaseSurvivalAdapter):
         Parameters
         ----------
         breaks : int or array-like
-            Break specification described in :class:`StepExpSurvivalAdapter`.
+            Break specification described in :class:`StepExpSurvivalBuilder`.
         event : numpy.ndarray of bool or None
             Validated event indicators.
         time : numpy.ndarray or None
@@ -303,7 +303,7 @@ class StepExpSurvivalAdapter(BaseSurvivalAdapter):
                 if len(time_breaks) < 2:
                     raise ValueError("cannot derive at least two unique breaks from observed event times; provide explicit breaks")
                 if len(time_breaks) < breaks:
-                    warnings.warn(f'only {len(time_breaks)} unique breaks were obtained instead of the {breaks} breaks requested in the argument for the StepExpSurvivalAdapter', stacklevel=2)
+                    warnings.warn(f'only {len(time_breaks)} unique breaks were obtained instead of the {breaks} breaks requested in the argument for the StepExpSurvivalBuilder', stacklevel=2)
         else:
             time_breaks = breaks
         return torch.tensor(_validate_time_grid(time_breaks, name="breaks"))
@@ -316,25 +316,25 @@ class StepExpSurvivalAdapter(BaseSurvivalAdapter):
 
 
 @dataclass
-class DerivedSurvivalAdapter(BaseSurvivalAdapter):
-    # abstract class for common behaviour between PH and AFT adapters
+class DerivedSurvivalBuilder(BaseSurvivalBuilder):
+    # abstract class for common behaviour between PH and AFT builders
     r"""Share baseline construction for transformed survival models.
 
     Parameters
     ----------
-    baseline : BaseSurvivalAdapter, optional
-        Baseline distribution factory; defaults to a new StepExpSurvivalAdapter.
+    baseline : BaseSurvivalBuilder, optional
+        Baseline distribution factory; defaults to a new StepExpSurvivalBuilder.
     baseline_params : array-like, shape (n_baseline_params,), optional
         Fixed raw baseline parameters, converted to a float32 tensor. If None,
         the module creates trainable baseline parameters.
 
     Notes
     -----
-    Abstract factory using :class:`BaseSurvivalAdapter`. Its concrete
+    Abstract factory using :class:`BaseSurvivalBuilder`. Its concrete
     subclasses supply ``module_class``; nested baselines receive the same
     outcome vectors.
     """
-    baseline: BaseSurvivalAdapter = field(default_factory=StepExpSurvivalAdapter)
+    baseline: BaseSurvivalBuilder = field(default_factory=StepExpSurvivalBuilder)
     baseline_params: Optional[ArrayLike] = None
 
     param_funcs = {
@@ -345,42 +345,42 @@ class DerivedSurvivalAdapter(BaseSurvivalAdapter):
     }
 
 @dataclass
-class ProportionalHazardSurvivalAdapter(DerivedSurvivalAdapter):
+class ProportionalHazardSurvivalBuilder(DerivedSurvivalBuilder):
     r"""Build a proportional hazards survival module.
 
     Parameters
     ----------
-    baseline : BaseSurvivalAdapter, optional
-        Baseline distribution factory; defaults to a new StepExpSurvivalAdapter.
+    baseline : BaseSurvivalBuilder, optional
+        Baseline distribution factory; defaults to a new StepExpSurvivalBuilder.
     baseline_params : array-like, shape (n_baseline_params,), optional
         Fixed raw baseline parameters, converted to a float32 tensor. If None,
         the module creates trainable baseline parameters.
 
     Notes
     -----
-    Includes the inherited :class:`DerivedSurvivalAdapter` options and
-    uses :class:`BaseSurvivalAdapter` construction. See
+    Includes the inherited :class:`DerivedSurvivalBuilder` options and
+    uses :class:`BaseSurvivalBuilder` construction. See
     :class:`survcraft.survival.ProportionalHazardSurvivalModule` for
     formulas and the handling of fixed baseline tensors.
     """
     module_class = ProportionalHazardSurvivalModule
 
 @dataclass
-class AcceleratedFailureTimeSurvivalAdapter(DerivedSurvivalAdapter):
+class AcceleratedFailureTimeSurvivalBuilder(DerivedSurvivalBuilder):
     r"""Build a time-scaled survival module.
 
     Parameters
     ----------
-    baseline : BaseSurvivalAdapter, optional
-        Baseline distribution factory; defaults to a new StepExpSurvivalAdapter.
+    baseline : BaseSurvivalBuilder, optional
+        Baseline distribution factory; defaults to a new StepExpSurvivalBuilder.
     baseline_params : array-like, shape (n_baseline_params,), optional
         Fixed raw baseline parameters, converted to a float32 tensor. If None,
         the module creates trainable baseline parameters.
 
     Notes
     -----
-    Includes the inherited :class:`DerivedSurvivalAdapter` options and
-    uses :class:`BaseSurvivalAdapter` construction. See
+    Includes the inherited :class:`DerivedSurvivalBuilder` options and
+    uses :class:`BaseSurvivalBuilder` construction. See
     :class:`survcraft.survival.AcceleratedFailureTimeSurvivalModule` for
     formulas and the handling of fixed baseline tensors.
     """
@@ -388,14 +388,14 @@ class AcceleratedFailureTimeSurvivalAdapter(DerivedSurvivalAdapter):
 
 
 @dataclass
-class MixtureSurvivalAdapter(BaseSurvivalAdapter):
+class MixtureSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a mixture with feature-dependent weights and component parameters.
 
     Parameters
     ----------
-    baselines : sequence of BaseSurvivalAdapter, optional
+    baselines : sequence of BaseSurvivalBuilder, optional
         At least two component factories; defaults to three independent
-        StepExpSurvivalAdapter instances.
+        StepExpSurvivalBuilder instances.
 
     Raises
     ------
@@ -404,18 +404,18 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
 
     Notes
     -----
-    Uses :class:`BaseSurvivalAdapter`. Every component receives the same
+    Uses :class:`BaseSurvivalBuilder`. Every component receives the same
     outcomes. See :class:`survcraft.survival.MixtureSurvivalModule`
     for formulas and raw parameter ordering.
     """
-    baselines: Sequence[BaseSurvivalAdapter] = field(
-        default_factory=lambda: [StepExpSurvivalAdapter() for _ in range(3)]
+    baselines: Sequence[BaseSurvivalBuilder] = field(
+        default_factory=lambda: [StepExpSurvivalBuilder() for _ in range(3)]
     )
     # TODO add baseline_parameters like ProportionalHazards and AFT
 
     @staticmethod
     def preprocess_baselines(
-        baselines: Sequence[BaseSurvivalAdapter],
+        baselines: Sequence[BaseSurvivalBuilder],
         event: Optional[numpy.ndarray],
         time: Optional[numpy.ndarray],
     ) -> list[BaseSurvivalModule]:
@@ -423,7 +423,7 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
 
         Parameters
         ----------
-        baselines : sequence of BaseSurvivalAdapter
+        baselines : sequence of BaseSurvivalBuilder
             At least two component factories.
         event : numpy.ndarray of bool or None
             Event indicators supplied to every factory.
@@ -441,7 +441,7 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
             If fewer than two baselines are supplied or construction fails.
         """
         if len(baselines) < 2:
-            raise ValueError("baselines must be a sequence of at least two survival adapter instances")
+            raise ValueError("baselines must be a sequence of at least two survival builder instances")
         return [
             b.get_module(event, time) for b in baselines
         ]
@@ -453,14 +453,14 @@ class MixtureSurvivalAdapter(BaseSurvivalAdapter):
 
 
 @dataclass
-class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
+class CompetingRisksSurvivalBuilder(BaseSurvivalBuilder):
     r"""Build a competing-risks model from independent cause modules.
 
     Parameters
     ----------
-    cause_modules : sequence of BaseSurvivalAdapter, optional
+    cause_modules : sequence of BaseSurvivalBuilder, optional
         At least two cause-module factories in cause order: ``cause_modules[k]`` models
-        event code ``k + 1``. Defaults to two WeibullSurvivalAdapter instances.
+        event code ``k + 1``. Defaults to two WeibullSurvivalBuilder instances.
     time_grid : int, array-like or None, default=100
         Grid used to integrate the cumulative incidence functions. An integer
         ``n`` requests the quantiles ``linspace(0, 1, n)`` of all observed
@@ -478,11 +478,11 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
     Notes
     -----
-    Uses :class:`BaseSurvivalAdapter` with ``competing_events = True``:
+    Uses :class:`BaseSurvivalBuilder` with ``competing_events = True``:
     outcomes are integer cause codes (0 = censored, k >= 1 = cause k), and a
     boolean indicator is read as codes 0/1. Each cause module is constructed with
     the boolean indicator ``event == k + 1``, so outcome-dependent cause modules
-    such as StepExpSurvivalAdapter use the event times of their own cause,
+    such as StepExpSurvivalBuilder use the event times of their own cause,
     with censoring and the other causes treated as censored. Such cause modules
     fail to build if their cause has no observed events.
 
@@ -492,8 +492,8 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
     See :class:`survcraft.survival.CompetingRisksSurvivalModule` for
     formulas and raw parameter ordering.
     """
-    cause_modules: Sequence[BaseSurvivalAdapter] = field(
-        default_factory=lambda: [WeibullSurvivalAdapter() for _ in range(2)]
+    cause_modules: Sequence[BaseSurvivalBuilder] = field(
+        default_factory=lambda: [WeibullSurvivalBuilder() for _ in range(2)]
     )
     time_grid: Union[int, ArrayLike, None] = 100
 
@@ -501,7 +501,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
     @staticmethod
     def preprocess_cause_modules(
-        cause_modules: Sequence[BaseSurvivalAdapter],
+        cause_modules: Sequence[BaseSurvivalBuilder],
         event: Optional[numpy.ndarray],
         time: Optional[numpy.ndarray],
     ) -> list[BaseSurvivalModule]:
@@ -509,7 +509,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
 
         Parameters
         ----------
-        cause_modules : sequence of BaseSurvivalAdapter
+        cause_modules : sequence of BaseSurvivalBuilder
             At least two cause-module factories in cause order.
         event : numpy.ndarray of bool or int, or None
             Validated cause codes; module k receives ``event == k + 1``.
@@ -528,7 +528,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
             number of cause modules, or a cause module fails to build.
         """
         if len(cause_modules) < 2:
-            raise ValueError("cause_modules must be a sequence of at least two survival adapter instances")
+            raise ValueError("cause_modules must be a sequence of at least two survival builder instances")
         if event is not None and event.max(initial=0) > len(cause_modules):
             raise ValueError(f"event codes go up to {event.max()} but only {len(cause_modules)} cause modules are defined")
         return [
@@ -547,7 +547,7 @@ class CompetingRisksSurvivalAdapter(BaseSurvivalAdapter):
         Parameters
         ----------
         time_grid : int, array-like or None
-            Grid specification described in :class:`CompetingRisksSurvivalAdapter`.
+            Grid specification described in :class:`CompetingRisksSurvivalBuilder`.
         event : numpy.ndarray or None
             Validated cause codes; unused, since every observed time counts.
         time : numpy.ndarray or None

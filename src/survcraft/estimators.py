@@ -19,8 +19,8 @@ from torch import Tensor
 from torch.nn import Module
 
 from ._validation import _is_valid_event, _validate_time_grid
-from .builders.inputs import BaseInputAdapter, FeedForwardNetAdapter, LinearFunctionInputAdapter
-from .builders.survival import BaseSurvivalAdapter, ExponentialSurvivalAdapter
+from .builders.inputs import BaseInputBuilder, FeedForwardNetBuilder, LinearFunctionInputBuilder
+from .builders.survival import BaseSurvivalBuilder, ExponentialSurvivalBuilder
 from .losses.base import BaseSurvivalLoss
 from .losses.brier import BrierLoss
 from .model import CheckDivergence, TorchModel, check_divergence_values
@@ -63,7 +63,7 @@ def add_exception_context(method: Method) -> Method:
     return cast(Method, wrapper)
 # TEST CODE
 #import numpy as np
-#import survcraft.adapters as ad
+#import survcraft.builders as ad
 #y = np.array([(0.0, False),], dtype=[('time', 'f8'), ('event', '?')])
 #ad.SurvivalPredictor().fit(np.array([0.0]), y)
 
@@ -74,9 +74,9 @@ class SurvivalEstimator(BaseEstimator):
 
     Parameters
     ----------
-    input : BaseInputAdapter, optional
+    input : BaseInputBuilder, optional
         Feature-map factory; the base estimator defaults to None.
-    survival : BaseSurvivalAdapter, optional
+    survival : BaseSurvivalBuilder, optional
         Distribution factory; the base estimator defaults to None.
     loss : survcraft.losses.BaseSurvivalLoss, optional
         Training objective; the base estimator defaults to None.
@@ -114,7 +114,7 @@ class SurvivalEstimator(BaseEstimator):
     For competing risks the event field holds nonnegative integer cause codes:
     0 means right censoring and k >= 1 an event of cause k. Boolean events
     become boolean tensors and integer codes int64 tensors. Single-risk
-    adapters and losses use the all-cause indicator ``event > 0``.
+    builders and losses use the all-cause indicator ``event > 0``.
 
     Time-dependent modes are ``failure``, ``survival``, ``density``, and
     ``hazard``. A shared time vector gives ``(n_samples, n_times)`` outputs;
@@ -134,11 +134,11 @@ class SurvivalEstimator(BaseEstimator):
     --------
     SurvivalPredictor : Train a model from censored outcomes.
     SurvivalSimulator : Sample outcomes from a lazily constructed model.
-    BaseInputAdapter : Feature-map construction.
-    BaseSurvivalAdapter : Distribution construction.
+    BaseInputBuilder : Feature-map construction.
+    BaseSurvivalBuilder : Distribution construction.
     """
-    input: Optional[BaseInputAdapter] = None
-    survival: Optional[BaseSurvivalAdapter] = None
+    input: Optional[BaseInputBuilder] = None
+    survival: Optional[BaseSurvivalBuilder] = None
     loss: Optional[BaseSurvivalLoss] = None
 
     device: Union[str, Sequence[str]] = "cpu"
@@ -280,14 +280,14 @@ class SurvivalEstimator(BaseEstimator):
         event: Optional[ArrayLike] = None,
         time: Optional[ArrayLike] = None,
     ) -> None:
-        r"""Construct and move a fresh model from adapter factories.
+        r"""Construct and move a fresh model from builder factories.
 
         Parameters
         ----------
         X : numpy.ndarray, shape (n_samples, n_features)
             Features used to infer input width.
         event : array-like of bool, optional
-            Observed events for outcome-dependent adapter construction.
+            Observed events for outcome-dependent builder construction.
         time : array-like, optional
             Matching observed times.
 
@@ -299,7 +299,7 @@ class SurvivalEstimator(BaseEstimator):
         Notes
         -----
         The input output width comes from survival_module.get_param_number().
-        Requires input and survival adapters to be configured.
+        Requires input and survival builders to be configured.
         """
         if self.check_divergence not in check_divergence_values:
             raise ValueError(f"unknown check_divergence policy: {self.check_divergence}")
@@ -469,12 +469,12 @@ class SurvivalPredictor(SurvivalEstimator):
 
     Parameters
     ----------
-    input : BaseInputAdapter, optional
-        Feature-map factory; defaults to a new FeedForwardNetAdapter.
+    input : BaseInputBuilder, optional
+        Feature-map factory; defaults to a new FeedForwardNetBuilder.
         Must have simulation_only=False.
-    survival : BaseSurvivalAdapter, optional
-        Distribution factory; defaults to a new ExponentialSurvivalAdapter.
-        This adapter and its nested adapters must have simulation_only=False.
+    survival : BaseSurvivalBuilder, optional
+        Distribution factory; defaults to a new ExponentialSurvivalBuilder.
+        This builder and its nested builders must have simulation_only=False.
     loss : survcraft.losses.BaseSurvivalLoss, optional
         Training objective; defaults to a new BrierLoss. Custom callables must
         accept ``(model, x, event, time, *, check_divergence="raise")``.
@@ -579,8 +579,8 @@ class SurvivalPredictor(SurvivalEstimator):
     --------
     survcraft.losses.BaseSurvivalLoss : Scalar objective contract and composition.
     """
-    input: BaseInputAdapter = field(default_factory=FeedForwardNetAdapter)
-    survival: BaseSurvivalAdapter = field(default_factory=ExponentialSurvivalAdapter)
+    input: BaseInputBuilder = field(default_factory=FeedForwardNetBuilder)
+    survival: BaseSurvivalBuilder = field(default_factory=ExponentialSurvivalBuilder)
     loss: BaseSurvivalLoss = field(default_factory=BrierLoss)
 
     batch_size: int = 256
@@ -753,7 +753,7 @@ class SurvivalPredictor(SurvivalEstimator):
         ------
         ValueError
             If a supplied structured target violates the target contract or
-            an input or survival adapter is simulation-only.
+            an input or survival builder is simulation-only.
         FailedConvergence
             If an epoch has no usable training batches.
 
@@ -822,7 +822,7 @@ class SurvivalPredictor(SurvivalEstimator):
         Raises
         ------
         ValueError
-            If an input or survival adapter (including nested adapters) is
+            If an input or survival builder (including nested builders) is
             simulation-only, times are negative, module construction fails,
             or prediction divergence violates the policy.
         AssertionError
@@ -838,23 +838,23 @@ class SurvivalPredictor(SurvivalEstimator):
         This lower-level entry point does not perform the full structured-target
         validation of :meth:`fit`. Non-finite validation losses are not filtered.
         """
-        # check that input and survival adapters do not have the simulation_only flag
-        adapters = [("input", self.input), ("survival", self.survival)]
-        while adapters:
-            name, adapter = adapters.pop()
-            if adapter.simulation_only:
+        # check that input and survival builders do not have the simulation_only flag
+        builders = [("input", self.input), ("survival", self.survival)]
+        while builders:
+            name, builder = builders.pop()
+            if builder.simulation_only:
                 raise ValueError(
-                    f"{name} ({type(adapter).__name__}) is simulation-only "
+                    f"{name} ({type(builder).__name__}) is simulation-only "
                     "and cannot be used in SurvivalPredictor; use SurvivalSimulator instead"
                 )
-            for key, value in adapter.get_params(deep=False).items():
-                if isinstance(value, (BaseInputAdapter, BaseSurvivalAdapter)):
-                    adapters.append((f"{name}.{key}", value))
+            for key, value in builder.get_params(deep=False).items():
+                if isinstance(value, (BaseInputBuilder, BaseSurvivalBuilder)):
+                    builders.append((f"{name}.{key}", value))
                 elif isinstance(value, (list, tuple)):
-                    adapters.extend(
+                    builders.extend(
                         (f"{name}.{key}[{i}]", item)
                         for i, item in enumerate(value)
-                        if isinstance(item, (BaseInputAdapter, BaseSurvivalAdapter))
+                        if isinstance(item, (BaseInputBuilder, BaseSurvivalBuilder))
                     )
 
         if not hasattr(self, "model_") or not warm_start:
@@ -1089,10 +1089,10 @@ class SurvivalSimulator(SurvivalEstimator):
 
     Parameters
     ----------
-    input : BaseInputAdapter, optional
-        Feature-map factory; defaults to a new LinearFunctionInputAdapter.
-    survival : BaseSurvivalAdapter, optional
-        Distribution factory; defaults to a new ExponentialSurvivalAdapter.
+    input : BaseInputBuilder, optional
+        Feature-map factory; defaults to a new LinearFunctionInputBuilder.
+    survival : BaseSurvivalBuilder, optional
+        Distribution factory; defaults to a new ExponentialSurvivalBuilder.
     loss : survcraft.losses.BaseSurvivalLoss, optional
         Inherited option, unused by simulation; defaults to None.
     device : str or sequence of str, default='cpu'
@@ -1119,7 +1119,7 @@ class SurvivalSimulator(SurvivalEstimator):
     Uses all inherited options and contracts in :class:`SurvivalEstimator`.
     The first prediction or simulation builds the model without outcomes.
     The inherited ``fit`` is a no-op. Later calls reuse the model, requiring
-    the same feature width; changing adapter options does not rebuild it.
+    the same feature width; changing builder options does not rebuild it.
 
     For a zero-based grid :math:`t_0,\ldots,t_{m-1}`, sampling uses
     :math:`p_j = F(t_{j+1})-F(t_j)` for :math:`j<m-1`, and
@@ -1137,8 +1137,8 @@ class SurvivalSimulator(SurvivalEstimator):
     >>> y.dtype.names
     ('event', 'time')
     """
-    input: BaseInputAdapter = field(default_factory=LinearFunctionInputAdapter)
-    survival: BaseSurvivalAdapter = field(default_factory=ExponentialSurvivalAdapter)
+    input: BaseInputBuilder = field(default_factory=LinearFunctionInputBuilder)
+    survival: BaseSurvivalBuilder = field(default_factory=ExponentialSurvivalBuilder)
     # precision: torch.dtype = torch.float64
 
     def predict(

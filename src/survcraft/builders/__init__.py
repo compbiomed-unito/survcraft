@@ -8,28 +8,28 @@ modules; survival builders may preprocess observed outcomes before
 constructing :mod:`survcraft.survival` modules.
 """
 
-from .inputs import BaseInputAdapter, FeedForwardNetAdapter, LinearFunctionInputAdapter
+from .inputs import BaseInputBuilder, FeedForwardNetBuilder, LinearFunctionInputBuilder
 from .survival import (
-    AcceleratedFailureTimeSurvivalAdapter,
-    BaseSurvivalAdapter,
-    CompetingRisksSurvivalAdapter,
-    DerivedSurvivalAdapter,
-    ExponentialSurvivalAdapter,
-    FractalNoiseSurvivalAdapter,
-    InverseGaussianSurvivalAdapter,
-    LevySurvivalAdapter,
-    LogNormalSurvivalAdapter,
-    MixtureSurvivalAdapter,
-    ProportionalHazardSurvivalAdapter,
-    StepExpSurvivalAdapter,
-    WeibullSurvivalAdapter,
+    AcceleratedFailureTimeSurvivalBuilder,
+    BaseSurvivalBuilder,
+    CompetingRisksSurvivalBuilder,
+    DerivedSurvivalBuilder,
+    ExponentialSurvivalBuilder,
+    FractalNoiseSurvivalBuilder,
+    InverseGaussianSurvivalBuilder,
+    LevySurvivalBuilder,
+    LogNormalSurvivalBuilder,
+    MixtureSurvivalBuilder,
+    ProportionalHazardSurvivalBuilder,
+    StepExpSurvivalBuilder,
+    WeibullSurvivalBuilder,
 )
 
 __all__ = [
-    "BaseInputAdapter", "LinearFunctionInputAdapter", "FeedForwardNetAdapter",
-    "BaseSurvivalAdapter", "DerivedSurvivalAdapter",
-    "ExponentialSurvivalAdapter", "WeibullSurvivalAdapter", "LogNormalSurvivalAdapter",
-    "LevySurvivalAdapter", "InverseGaussianSurvivalAdapter", "StepExpSurvivalAdapter",
-    "ProportionalHazardSurvivalAdapter", "AcceleratedFailureTimeSurvivalAdapter",
-    "MixtureSurvivalAdapter", "CompetingRisksSurvivalAdapter", "FractalNoiseSurvivalAdapter",
+    "BaseInputBuilder", "LinearFunctionInputBuilder", "FeedForwardNetBuilder",
+    "BaseSurvivalBuilder", "DerivedSurvivalBuilder",
+    "ExponentialSurvivalBuilder", "WeibullSurvivalBuilder", "LogNormalSurvivalBuilder",
+    "LevySurvivalBuilder", "InverseGaussianSurvivalBuilder", "StepExpSurvivalBuilder",
+    "ProportionalHazardSurvivalBuilder", "AcceleratedFailureTimeSurvivalBuilder",
+    "MixtureSurvivalBuilder", "CompetingRisksSurvivalBuilder", "FractalNoiseSurvivalBuilder",
 ]

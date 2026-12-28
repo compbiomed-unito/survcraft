@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft.builders import FeedForwardNetAdapter
+from survcraft.builders import FeedForwardNetBuilder
 from survcraft.estimators import SurvivalPredictor
 from survcraft.model import TorchModel
 from survcraft import survival as sm
@@ -76,7 +76,7 @@ def test_nonfinite_time_predictions_have_correct_diagnostics(policy, scalar):
 
 
 def test_distribution_inspection_disables_dropout_and_preserves_batch_norm_state():
-    predictor = SurvivalPredictor(input=FeedForwardNetAdapter(
+    predictor = SurvivalPredictor(input=FeedForwardNetBuilder(
         hidden_sizes=[8], dropout=0.5, batch_norm=True))
     X = np.arange(32, dtype=np.float32).reshape(8, 4) / 10
     predictor._init_model(X)

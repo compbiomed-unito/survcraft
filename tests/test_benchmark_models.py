@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft.builders import ExponentialSurvivalAdapter, FeedForwardNetAdapter
+from survcraft.builders import ExponentialSurvivalBuilder, FeedForwardNetBuilder
 from survcraft.estimators import SurvivalPredictor
 from survcraft import losses as lm
 
@@ -48,8 +48,8 @@ def predictor():
     # Factory-side randomness must also be isolated from warm-up fits.
     torch.rand(3)
     return SurvivalPredictor(
-        input=FeedForwardNetAdapter(hidden_sizes=[4]),
-        survival=ExponentialSurvivalAdapter(), loss=lm.FullLikelihoodLoss(),
+        input=FeedForwardNetBuilder(hidden_sizes=[4]),
+        survival=ExponentialSurvivalBuilder(), loss=lm.FullLikelihoodLoss(),
         epochs=1, device="cpu",
     )
 
@@ -196,7 +196,7 @@ def test_cli_early_stopping_and_training_cap(monkeypatch, early_stopping):
         return [{"status": "success"}]
 
     monkeypatch.setattr(benchmark, "run_benchmark", run)
-    arguments = ["benchmark_models.py", "--survivals", "ExponentialSurvivalAdapter",
+    arguments = ["benchmark_models.py", "--survivals", "ExponentialSurvivalBuilder",
                  "--losses", "FullLikelihoodLoss", "--epochs", "1", "2",
                  "--devices", "cpu", "--max-train-samples", "8"]
     if early_stopping:

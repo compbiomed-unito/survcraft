@@ -31,7 +31,7 @@ def check_survival_outcomes(events, times):
     This helper does not check nonnegativity of codes or times, finiteness,
     nonempty input, device compatibility, or that codes do not exceed the
     number of model causes: those checks need a device-to-host readback and
-    are performed once on the CPU by the adapters
+    are performed once on the CPU by the estimators
     (:meth:`survcraft.estimators.SurvivalPredictor.train`). Callers must satisfy
     the full loss contract.
     """
@@ -71,9 +71,9 @@ def _select_cause(x, events):
     -----
     A single cause absorbs every event, whatever its code: selecting the only
     column is free (no readback) and keeps direct calls, which bypass the
-    adapter, safe. For K > 1 codes are assumed not to exceed K: that check
+    builder, safe. For K > 1 codes are assumed not to exceed K: that check
     needs a device-to-host readback, so it is done once on the CPU by the
-    adapter; an out-of-range code makes gather fail, not pass silently.
+    builder; an out-of-range code makes gather fail, not pass silently.
     """
     if x.shape[-1] == 1:
         return x[..., 0]

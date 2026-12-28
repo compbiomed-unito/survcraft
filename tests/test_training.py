@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft.builders import FeedForwardNetAdapter
+from survcraft.builders import FeedForwardNetBuilder
 from survcraft.estimators import FailedConvergence, SurvivalPredictor
 from survcraft.losses import BaseSurvivalLoss
 
@@ -68,7 +68,7 @@ def test_early_stopping_restores_best_parameters_and_buffers(epochs, patience, w
     time = np.ones(32, dtype=np.float32)
     loss = ScheduledValidationLoss()
     predictor = SurvivalPredictor(
-        input=FeedForwardNetAdapter(hidden_sizes=[4], batch_norm=True),
+        input=FeedForwardNetBuilder(hidden_sizes=[4], batch_norm=True),
         loss=loss,
         early_stopping=True,
         early_stopping_patience=patience,

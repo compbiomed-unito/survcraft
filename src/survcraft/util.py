@@ -38,26 +38,26 @@ def get_subclasses_in_module(module, base_class, include_abstract=False):
             if include_abstract or not inspect.isabstract(obj):
                 yield obj
 
-def get_input_adapters(include_simulation=False):
+def get_input_builders(include_simulation=False):
     return [
-        ia for ia in get_subclasses_in_module(builders, builders.BaseInputAdapter)
+        ia for ia in get_subclasses_in_module(builders, builders.BaseInputBuilder)
         if include_simulation or not ia.simulation_only
     ]
 
-def get_survival_adapters(include_simulation=False):
-    r"""List concrete survival adapter classes defined in adapters.
+def get_survival_builders(include_simulation=False):
+    r"""List concrete survival builder classes defined in builders.
 
     Returns
     -------
     list of type
-        Locally defined subclasses of BaseSurvivalAdapter.
+        Locally defined subclasses of BaseSurvivalBuilder.
 
     See Also
     --------
     get_subclasses_in_module : Discovery rules.
     """
     return [
-        sa for sa in get_subclasses_in_module(builders, builders.BaseSurvivalAdapter)
+        sa for sa in get_subclasses_in_module(builders, builders.BaseSurvivalBuilder)
         if include_simulation or not sa.simulation_only
     ]
 

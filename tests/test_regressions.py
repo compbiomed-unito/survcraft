@@ -2,9 +2,9 @@ import numpy as np
 import torch
 
 from survcraft.builders import (
-    AcceleratedFailureTimeSurvivalAdapter,
-    ExponentialSurvivalAdapter,
-    FeedForwardNetAdapter,
+    AcceleratedFailureTimeSurvivalBuilder,
+    ExponentialSurvivalBuilder,
+    FeedForwardNetBuilder,
 )
 from survcraft.estimators import SurvivalPredictor
 from survcraft import losses as lm
@@ -60,9 +60,9 @@ def test_partial_likelihood_implementations(whas500_data):
 
 def test_squared_loss_supports_aft_predictor(whas500_data):
     predictor = SurvivalPredictor(
-        input=FeedForwardNetAdapter(hidden_sizes=[16]),
-        survival=AcceleratedFailureTimeSurvivalAdapter(
-            baseline=ExponentialSurvivalAdapter()
+        input=FeedForwardNetBuilder(hidden_sizes=[16]),
+        survival=AcceleratedFailureTimeSurvivalBuilder(
+            baseline=ExponentialSurvivalBuilder()
         ),
         loss=lm.SquaredLoss(),
         epochs=2,
@@ -82,7 +82,7 @@ def test_main_lists_abstract_and_concrete_classes(capsys):
     runpy.run_module("survcraft", run_name="__main__")
     out = capsys.readouterr().out
 
-    assert "DerivedSurvivalAdapter (abstract)" in out
-    assert "WeibullSurvivalAdapter (concrete)" in out
+    assert "DerivedSurvivalBuilder (abstract)" in out
+    assert "WeibullSurvivalBuilder (concrete)" in out
     assert "FeedForwardNet (concrete)" in out
     assert "BaseInputModule" not in out

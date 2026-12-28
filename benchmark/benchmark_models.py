@@ -34,10 +34,10 @@ from sksurv.metrics import integrated_brier_score
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import survcraft
-from survcraft.builders import FeedForwardNetAdapter, WeibullSurvivalAdapter
+from survcraft.builders import FeedForwardNetBuilder, WeibullSurvivalBuilder
 from survcraft.estimators import SurvivalPredictor
 from survcraft.datasets import list_datasets, load_dataset
-from survcraft.util import get_loss_modules, get_survival_adapters
+from survcraft.util import get_loss_modules, get_survival_builders
 
 
 FIELDS = [
@@ -424,7 +424,7 @@ def run_benchmark(models, datasets=None, *, repeats=3, warmup_epochs=1,
     models : mapping of str to callable
         Names mapped to zero-argument factories returning fresh SurvivalPredictor
         instances. Factories control all model options, including device, epochs,
-        input maps, nested survival adapters, and losses (modules or any
+        input maps, nested survival builders, and losses (modules or any
         callable the predictor accepts). A device is CPU, CUDA, 'auto', or a
         nonempty list of these; from a list, one is picked per fit and recorded.
         Models are never reused between fits.
@@ -487,7 +487,7 @@ def run_benchmark(models, datasets=None, *, repeats=3, warmup_epochs=1,
     Examples
     --------
     >>> models = {"custom": lambda: SurvivalPredictor(
-    ...     survival=WeibullSurvivalAdapter(), epochs=2, device="cpu")}
+    ...     survival=WeibullSurvivalBuilder(), epochs=2, device="cpu")}
     >>> rows = run_benchmark(models, ["sksurv:whas500"], repeats=1,
     ...                      warmup_epochs=0, output="/tmp/custom-models.csv")
     """
@@ -648,7 +648,7 @@ def _select(names, classes, kind):
 
 def _make_predictor(survival, loss, batch_size, epochs, device, early_stopping=False):
     return SurvivalPredictor(
-        input=FeedForwardNetAdapter(hidden_sizes=[32, 32]),
+        input=FeedForwardNetBuilder(hidden_sizes=[32, 32]),
         survival=survival(), loss=loss(), batch_size=batch_size,
         epochs=epochs, device=device, early_stopping=early_stopping,
     )
@@ -667,7 +667,7 @@ def main():
     parser.add_argument("--datasets", nargs="+", default=["all"],
                         help="Dataset names such as sksurv:whas500, or all (default: all)")
     parser.add_argument("--survivals", nargs="+", default=["all"],
-                        help="Survival adapter class names to sweep, or all (default: all)")
+                        help="Survival builder class names to sweep, or all (default: all)")
     parser.add_argument("--losses", nargs="+", default=["all"],
                         help="Loss class names to sweep, or all constructible without arguments (default: all)")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[256],
@@ -713,7 +713,7 @@ def main():
         if min(*args.batch_sizes, *args.epochs, args.repeats) < 1:
             raise ValueError("Batch sizes, epochs, and repeats must be positive")
         devices = list(dict.fromkeys(_device(device) for device in args.devices))
-        survivals = _select(args.survivals, get_survival_adapters(), "survivals")
+        survivals = _select(args.survivals, get_survival_builders(), "survivals")
         losses = _select(args.losses, get_loss_modules(), "losses")
         models = {}
         for survival, loss, batch, epochs, device in itertools.product(

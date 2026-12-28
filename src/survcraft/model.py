@@ -41,9 +41,9 @@ class TorchModel(torch.nn.Module):
     Parameters
     ----------
     input_module : torch.nn.Module
-        Feature-to-raw-parameter map following :class:`BaseInputAdapter`.
+        Feature-to-raw-parameter map following :class:`BaseInputBuilder`.
     survival_module : survcraft.survival.BaseSurvivalModule
-        Distribution module following :class:`BaseSurvivalAdapter`.
+        Distribution module following :class:`BaseSurvivalBuilder`.
 
     Attributes
     ----------

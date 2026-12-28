@@ -153,7 +153,7 @@ class BaseSurvivalModule(torch.nn.Module):
 
     See Also
     --------
-    survcraft.builders.BaseSurvivalAdapter : Construction from estimator options.
+    survcraft.builders.BaseSurvivalBuilder : Construction from estimator options.
     survcraft.estimators.SurvivalEstimator : Array prediction interface.
     """
 

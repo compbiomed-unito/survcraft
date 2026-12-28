@@ -4,7 +4,7 @@
 // All survcraft knowledge comes from the "catalog" trait and from the
 // interface widths computed by the kernel ("dims" messages, see editor.py).
 
-const label = (name) => name.replace(/SurvivalAdapter$/, "").replace(/Adapter$/, "");
+const label = (name) => name.replace(/SurvivalBuilder$/, "").replace(/Builder$/, "");
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const show = (value) => (typeof value === "string" ? value : JSON.stringify(value));
 const SLOT_TEXT = { input: "+ input module", survival: "+ survival module", loss: "+ loss" };

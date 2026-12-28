@@ -1,4 +1,4 @@
-r"""Print locally defined adapter, input, survival, and loss classes.
+r"""Print locally defined builder, input, survival, and loss classes.
 
 Notes
 -----
@@ -16,8 +16,8 @@ import inspect
 from .util import get_subclasses_in_module
 
 stuff = [
-    ('Input adapters', builders, builders.BaseInputAdapter),
-    ('Survival adapters', builders, builders.BaseSurvivalAdapter),
+    ('Input builders', builders, builders.BaseInputBuilder),
+    ('Survival builders', builders, builders.BaseSurvivalBuilder),
     ('Input modules', inputs, inputs.BaseInputModule),
     ('Survival modules', survival, survival.BaseSurvivalModule),
     ('Loss modules', losses, losses.BaseSurvivalLoss),
