@@ -1,0 +1,48 @@
+# Mechanical commits of the module reorganization: trimming the
+# history-preserving split copies and renaming adapters to builders.
+# GitHub skips them in blame automatically; locally run
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# These hashes stay valid only if the branch is merged with a merge
+# commit (no squash, no rebase).
+
+# Trim inputs/ copies to one module per file
+21cf439ac44bf41299c0455bc1b76023989dcb18
+
+# Trim survival/ copies, step 1/4: delete code owned by other files
+216945ead2fba02b3b1f7a7cdcb522957c14b76e
+
+# Trim survival/ copies, step 2/4: delete code owned by other files
+4130eed551ac3879ef431a6dcf0662d6aac893f8
+
+# Trim survival/ copies, step 3/4: delete code owned by other files
+0a65504d5044b76dee895be71f56682ae7ce8366
+
+# Trim survival/ copies, step 4/4: headers, imports and package exports
+af883c90bdbdbe6c9fcee9a994b7f1ad3bd4974f
+
+# Trim losses/ copies, step 1/4: delete code owned by other files
+fde0efbd1c08b19d4c293d79aa8be9fad166651d
+
+# Trim losses/ copies, step 2/4: delete code owned by other files
+84d288c4ee7d3e70d8589bd00ba2689939aa2dac
+
+# Trim losses/ copies, step 3/4: delete code owned by other files
+0ba2384089317710eee7533d1c5814cb49a37146
+
+# Trim losses/ copies, step 4/4: headers, imports and package exports
+32c0b7510e4290d703adc728129632ee1bd34e9e
+
+# Trim adapters.py copies, step 1/4: delete code owned by other files
+263998d8a7cfc935f182329f7ca52ac15d495824
+
+# Trim adapters.py copies, step 2/4: delete code owned by other files
+6714ce9603c0086e961448ec95f68038ad8d976d
+
+# Trim adapters.py copies, step 3/4: delete code owned by other files
+8ba7aa8fe938a0ff2944bb42919bf85ed14f23c5
+
+# Trim adapters.py copies, step 4/4: headers, imports and package exports
+1606467845109c2f0da4d9717c0ffb18d4022b6c
+
+# Rename adapters to builders
+52db88a65914c96b50ee236747693ef2025db5dc
