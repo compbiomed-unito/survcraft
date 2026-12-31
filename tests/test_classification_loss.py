@@ -2,7 +2,8 @@
 import pytest
 import torch
 
-from survcraft import adapters as ad, loss_modules as lm, survival_modules as sm
+from survcraft.model import TorchModel
+from survcraft import losses as lm, survival as sm
 
 
 class FixedClassificationLoss(lm.ClassificationFixedTimesLoss):
@@ -21,6 +22,11 @@ class PredictionTable(torch.nn.Module):
         self.logits = torch.nn.Parameter(torch.linspace(-2., 2., 12, dtype=dtype, device=device).reshape(4, 3))
 
     def forward(self, mode, x, times, *, check_divergence):
+        # log modes used by BCEBatchTimesLoss
+        if mode == "log_survival":  # log(1 - sigmoid)
+            return torch.nn.functional.logsigmoid(-self.logits)
+        if mode == "log_failure":
+            return torch.nn.functional.logsigmoid(self.logits).unsqueeze(-1)
         assert mode == "failure"
         return self.logits.sigmoid().unsqueeze(-1)  # unit cause axis
 
@@ -167,7 +173,7 @@ def test_classification_cpu_and_gpu_paths_match_values_and_gradients(device, cri
 ], ids=["event-times", "all-times", "random-unique-times"])
 def test_batch_classification_paths_match_with_shared_model_parameters(device, loss_cls, dtype, options):
     torch.manual_seed(31)
-    model = ad.TorchModel(torch.nn.Linear(2, 1), sm.ExponentialSurvivalModule()).to(device=device, dtype=dtype)
+    model = TorchModel(torch.nn.Linear(2, 1), sm.ExponentialSurvivalModule()).to(device=device, dtype=dtype)
     x = torch.linspace(-0.5, 0.5, 12, device=device, dtype=dtype).reshape(6, 2)
     events = torch.tensor([True, False, True, True, False, True], device=device)
     times = torch.tensor([1., 2., 3., 1., 4., 2.], device=device, dtype=dtype)

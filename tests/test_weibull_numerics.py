@@ -2,9 +2,15 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad
-from survcraft import survival_modules as sm
-from survcraft.loss_modules import BCEBatchTimesLoss
+from survcraft.builders import (
+    FeedForwardNetBuilder,
+    MixtureSurvivalBuilder,
+    WeibullSurvivalBuilder,
+)
+from survcraft.estimators import SurvivalPredictor
+from survcraft import survival as sm
+from survcraft.numerics import log1mexp
+from survcraft.losses import BCEBatchTimesLoss
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -73,10 +79,43 @@ def test_weibull_survival_passes_gradcheck(mode):
     assert torch.autograd.gradcheck(lambda p: module(mode, p, times), (raw,))
 
 
+def test_weibull_log_failure_passes_gradcheck_across_its_branches():
+    module = sm.WeibullSurvivalModule().double()
+    raw = torch.tensor([[0.3, 2.0]], dtype=torch.float64, requires_grad=True)
+    # shape ~2.1: the earliest times fall below the series threshold
+    times = torch.tensor([1e-30, 1e-9, 1e-8, 1e-7, 0.1, 1.0, 5.0], dtype=torch.float64)
+    assert torch.autograd.gradcheck(lambda p: module("log_failure", p, times), (raw,))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_weibull_log_failure_is_exact_where_the_power_underflows(dtype):
+    module = sm.WeibullSurvivalModule().to(dtype)
+    raw = torch.tensor([[0.0, 3.0], [-2.0, 1.0], [2.0, -1.0]], dtype=dtype, requires_grad=True)
+    times = torch.logspace(-37, 1, 200, dtype=dtype)
+    out = module("log_failure", raw, times)[..., 0]
+    params = module.preprocess_params(raw.detach().double())
+    log_power = params["shape"] * (torch.log(times.double()) - torch.log(params["scale"]))
+    # float64 reference: below -40 the series correction is under double resolution
+    expected = torch.where(log_power < -40.0, log_power, torch.log(-torch.expm1(-torch.exp(log_power))))
+    tolerance = {"rtol": 1e-4, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-10, "atol": 1e-12}
+    torch.testing.assert_close(out.double(), expected, **tolerance)
+    if dtype == torch.float32:
+        # log1mexp(log_survival), the generic derivation, is -inf there
+        assert torch.isneginf(log1mexp(module("log_survival", raw, times))).any()
+    out.sum().backward()
+    assert torch.isfinite(raw.grad).all()
+
+    raw.grad = None
+    zero = module("log_failure", raw, torch.zeros(1, dtype=dtype))
+    assert torch.isneginf(zero).all()
+    zero.clamp_min(-1.0).sum().backward()
+    torch.testing.assert_close(raw.grad, torch.zeros_like(raw))
+
+
 def test_bce_training_with_an_overflowing_weibull_mixture_component():
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[]),
-        survival=ad.MixtureSurvivalAdapter([ad.WeibullSurvivalAdapter() for _ in range(3)]),
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetBuilder(hidden_sizes=[]),
+        survival=MixtureSurvivalBuilder([WeibullSurvivalBuilder() for _ in range(3)]),
         loss=BCEBatchTimesLoss(max_times=8),
         epochs=2,
         batch_size=4,

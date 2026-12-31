@@ -1,0 +1,155 @@
+r"""Builders configuring and constructing input modules."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Callable, ClassVar, Literal, Optional, Sequence
+
+from sklearn.base import BaseEstimator
+import torch
+from torch.nn import Module
+
+from ..inputs.feed_forward import FeedForwardNet
+from ..inputs.linear_function import LinearFunctionInputModule
+
+
+# Input modules
+class BaseInputBuilder(BaseEstimator, ABC):
+    r"""Construct input modules from scikit-learn estimator parameters.
+
+    Attributes
+    ----------
+    module_class : type of torch.nn.Module
+        Constructor supplied by each concrete builder.
+    simulation_only : bool, default=False
+        Class attribute. If True, the builder is intended for simulation and
+        is rejected by :class:`SurvivalPredictor` when training.
+
+    Notes
+    -----
+    ``get_module(d, p)`` constructs a fresh module using ``input_size=d``,
+    ``output_size=p``, and the builder parameters from ``get_params()``. Its
+    forward method maps float32 features of shape ``(n_samples, d)`` to
+    unconstrained distribution parameters of shape ``(n_samples, p)``.
+    Construction does not fit the module or move it to an estimator device;
+    :class:`SurvivalEstimator` moves the assembled model. Builder instances
+    expose scikit-learn ``get_params`` and ``set_params``.
+    """
+    @property
+    @abstractmethod
+    def module_class(self) -> type[Module]:
+        r"""Return the module constructor.
+
+        Returns
+        -------
+        type of torch.nn.Module
+            Constructor accepting feature and parameter widths and builder options.
+        """
+        raise NotImplementedError
+    simulation_only: ClassVar[bool] = False
+
+    def get_module(self, input_size: int, output_size: int) -> Module:
+        r"""Build a fresh feature-to-parameter module.
+
+        Parameters
+        ----------
+        input_size : int
+            Number of input features.
+        output_size : int
+            Number of raw survival parameters.
+
+        Returns
+        -------
+        torch.nn.Module
+            Newly constructed module following the :class:`BaseInputBuilder` contract.
+        """
+        return self.module_class(
+            input_size=input_size, output_size=output_size, **self.get_params()
+        )
+
+
+@dataclass
+class LinearFunctionInputBuilder(BaseInputBuilder):
+    r"""Build a fixed affine feature map.
+
+    Parameters
+    ----------
+    mode : {'identity', 'random'}, default='identity'
+        Use a rectangular identity matrix or uniform random weights.
+    multiplier : float, default=1.0
+        Multiply the weight matrix by this value.
+    shift : float, default=0.0
+        Add this scalar to every output.
+    use_first_n_feats : int, optional
+        Set weight rows after this many features to zero.
+    seed : int, optional
+        Seed the local PyTorch generator in random mode.
+
+    Attributes
+    ----------
+    simulation_only : bool
+        True; this builder supports simulation with :class:`SurvivalSimulator`
+        and cannot be used to train a :class:`SurvivalPredictor`.
+
+    Notes
+    -----
+    Uses the construction contract in :class:`BaseInputBuilder`. The output
+    is ``X @ W + shift``; weights are buffers, not trainable parameters.
+
+    See Also
+    --------
+    survcraft.inputs.LinearFunctionInputModule : Affine implementation.
+    """
+    module_class = LinearFunctionInputModule
+    simulation_only: ClassVar[bool] = True
+
+    mode: Literal["identity", "random"] = "identity"
+    multiplier: float = 1.0
+    shift: float = 0.0
+    use_first_n_feats: Optional[int] = None
+    seed: Optional[int] = None
+
+
+@dataclass
+class FeedForwardNetBuilder(BaseInputBuilder):
+    r"""Build a trainable feed-forward feature map.
+
+    Parameters
+    ----------
+    hidden_sizes : sequence of int, default=[]
+        Hidden layer widths; the default has no hidden layers.
+    hidden_activation : callable, default=torch.nn.ReLU
+        Zero-argument constructor called for each hidden activation.
+    output_activation : callable, optional
+        Zero-argument constructor for an optional output activation.
+    batch_norm : bool, default=False
+        Add batch normalization before each hidden activation.
+    dropout : float, default=0.0
+        Dropout probability after each hidden activation.
+
+    Notes
+    -----
+    Uses the construction contract in :class:`BaseInputBuilder`. Output
+    values are raw parameters; distribution constraints are applied later
+    by the survival module.
+
+    See Also
+    --------
+    survcraft.inputs.FeedForwardNet : Network implementation.
+    """
+    module_class = FeedForwardNet
+
+    hidden_sizes: Sequence[int] = field(default_factory=list)
+    #shape: Optional[(Literal['barrel'], Literal['input'] | int, int)] = None
+    hidden_activation: Callable[[], Module] = torch.nn.ReLU
+    output_activation: Optional[Callable[[], Module]] = None
+    batch_norm: bool = False
+    dropout: float = 0.0
+
+    # this cannot work because here we do not know the input size...
+    #def __post_init__(self):
+    #    if self.shape is not None:
+    #        assert self.hidden_sizes == []
+    #        shape, width, layers = self.shape
+    #        if width == 'input':

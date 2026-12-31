@@ -1,0 +1,206 @@
+.sc-editor {
+  position: relative;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  color: #222;
+}
+.sc-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+}
+.sc-button {
+  padding: 4px 12px;
+  border: 1px solid #888;
+  border-radius: 4px;
+  background: #f4f4f4;
+  cursor: pointer;
+  font: inherit;
+}
+.sc-button:disabled { opacity: 0.45; cursor: default; }
+.sc-button.sc-primary { background: #2d6cdf; border-color: #2d6cdf; color: #fff; }
+.sc-status { margin-left: 6px; color: #555; }
+.sc-status.sc-error { color: #b00020; }
+
+/* canvas: the diagram, with the SVG lines drawn on top of it */
+.sc-canvas {
+  position: relative;
+  overflow: auto;
+  max-height: 680px;
+  border: 1px solid #ccc;
+  background: #fbfbfb;
+}
+.sc-diagram { display: inline-block; min-width: 100%; }
+.sc-lines { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; }
+.sc-line { fill: none; stroke: #666; stroke-width: 1.5; }
+.sc-line-label { font-size: 11px; fill: #333; text-anchor: middle; }
+.sc-line-label-bg { fill: #fff; opacity: 0.92; }
+
+.sc-predictor {
+  display: inline-block;
+  margin: 10px;
+  border: 2px solid #3f6ea5;
+  border-radius: 8px;
+  background: #fff;
+}
+.sc-predictor > .sc-head { background: #3f6ea5; }
+.sc-predictor > .sc-head .sc-summary { color: #e3ebf8; font-weight: normal; }
+.sc-flow {
+  display: flex;
+  align-items: center;
+  gap: 60px;
+  padding: 24px 28px;
+}
+
+/* module boxes */
+.sc-box {
+  position: relative;
+  min-width: 110px;
+  border: 2px solid var(--c);
+  border-radius: 6px;
+  background: #fff;
+}
+.sc-input { --c: #3c8f6e; }
+.sc-survival { --c: #b06a3b; }
+.sc-loss, .sc-losses { --c: #7d55a0; }
+.sc-survival .sc-survival { background: #fdf7f2; }
+.sc-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  background: var(--c);
+  color: #fff;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sc-title { cursor: help; }
+.sc-buttons { margin-left: auto; display: flex; gap: 2px; }
+.sc-icon {
+  padding: 0 3px;
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  opacity: 0.85;
+}
+.sc-icon:hover { opacity: 1; background: rgba(255, 255, 255, 0.2); border-radius: 3px; }
+.sc-body { padding: 4px 8px; }
+.sc-summary { max-width: 280px; font-size: 11px; color: #555; overflow-wrap: anywhere; }
+.sc-own { font-size: 11px; color: #777; white-space: pre; }
+.sc-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 8px 44px 8px 52px; /* room for the lines fanning in and out */
+}
+.sc-row { display: flex; align-items: center; gap: 30px; }
+.sc-empty {
+  position: relative;
+  padding: 10px 14px;
+  border: 2px dashed #aaa;
+  border-radius: 6px;
+  color: #666;
+  background: #fff;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sc-empty:hover { border-color: #2d6cdf; color: #2d6cdf; }
+.sc-empty .sc-icon { margin-left: 8px; color: #888; }
+.sc-add {
+  padding: 2px 8px;
+  border: 1px dashed #aaa;
+  border-radius: 4px;
+  background: none;
+  color: #555;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.sc-add:hover { border-color: #2d6cdf; color: #2d6cdf; }
+
+/* chips: data sources, own parameter groups, results */
+.sc-chip {
+  position: relative;
+  padding: 3px 9px;
+  border: 1px solid #bbb;
+  border-radius: 10px;
+  background: #f4f4f4;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.sc-data { background: #eef3fb; border-color: #9bb3d6; }
+.sc-param, .sc-theta { background: #fbf1e8; border-color: #d9b394; }
+.sc-loss-column { display: flex; flex-direction: column; align-items: center; gap: 22px; margin-left: 70px; }
+.sc-losses .sc-inner { padding: 8px 14px; }
+.sc-loss .sc-head { font-weight: 500; }
+.sc-coeff { width: 3.5em; padding: 0 3px; border: none; border-radius: 3px; font: inherit; }
+.sc-times { opacity: 0.8; }
+
+/* connection points */
+.sc-port {
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: #555;
+}
+.sc-port-in { left: -5px; }
+.sc-port-out { right: -5px; }
+.sc-port-top { top: -5px; left: 50%; margin: 0 0 0 -4px; }
+.sc-port-bottom { top: auto; bottom: -5px; left: 50%; margin: 0 0 0 -4px; }
+
+/* menus and dialog */
+.sc-menu {
+  position: absolute;
+  z-index: 50;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px 0;
+  border: 1px solid #bbb;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.2);
+}
+.sc-menu-item { padding: 4px 14px; cursor: pointer; white-space: nowrap; }
+.sc-menu-item:hover { background: #e8f0fd; }
+.sc-code { margin-top: 6px; }
+.sc-code pre {
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow-x: auto;
+  border: 1px solid #ddd;
+  background: #f6f8fa;
+  font-size: 12px;
+}
+.sc-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 60px;
+  background: rgba(0, 0, 0, 0.25);
+}
+.sc-dialog {
+  width: min(460px, 90%);
+  max-height: 460px;
+  overflow-y: auto;
+  padding: 14px 16px;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.3);
+}
+.sc-dialog h3 { margin: 0 0 2px; font-size: 15px; }
+.sc-dialog .sc-doc { margin: 0 0 10px; color: #555; }
+.sc-field { display: grid; grid-template-columns: 40% 60%; align-items: center; margin: 6px 0; }
+.sc-field label { cursor: help; }
+.sc-field input[type="text"], .sc-field select { box-sizing: border-box; width: 100%; padding: 3px 5px; font: inherit; }
+.sc-field input[type="checkbox"] { justify-self: start; }
+.sc-dialog-error { min-height: 1.2em; margin-top: 6px; color: #b00020; }
+.sc-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }

@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 import torch
 
-import survcraft.adapters as ad
+from survcraft.builders import LinearFunctionInputBuilder, StepExpSurvivalBuilder
+from survcraft.estimators import SurvivalSimulator
 from survcraft.datasets import load_dataset
 
 
@@ -37,9 +38,9 @@ def simulated_dataset():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(96, 4)).astype(np.float32)
     times = np.linspace(0.0, 3.0, 48, dtype=np.float32)
-    simulator = ad.SurvivalSimulator(
-        input=ad.LinearFunctionInputAdapter(),
-        survival=ad.StepExpSurvivalAdapter(breaks=6),
+    simulator = SurvivalSimulator(
+        input=LinearFunctionInputBuilder(),
+        survival=StepExpSurvivalBuilder(breaks=6),
     )
     y = simulator.simulate(X=X, times=times, seed=0)
     return X, y, times

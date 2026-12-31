@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad
-from survcraft.loss_modules import BaseSurvivalLoss
+from survcraft.builders import FeedForwardNetBuilder
+from survcraft.estimators import FailedConvergence, SurvivalPredictor
+from survcraft.losses import BaseSurvivalLoss
 
 
 class BufferedLoss(BaseSurvivalLoss):
@@ -27,7 +28,7 @@ def test_loss_buffers_and_validation_batch_mean(device, capsys):
         pytest.skip("CUDA is unavailable")
     loss = BufferedLoss(0.5) + BufferedLoss(0.5)
     test_loss = BufferedLoss(2.0)
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         loss=loss, device=device, epochs=1, batch_size=2,
         early_stopping=True, validation_ratio=0.375, history=True, verbose=3,
     )
@@ -66,8 +67,8 @@ def test_early_stopping_restores_best_parameters_and_buffers(epochs, patience, w
     event = np.ones(32, dtype=bool)
     time = np.ones(32, dtype=np.float32)
     loss = ScheduledValidationLoss()
-    predictor = ad.SurvivalPredictor(
-        input=ad.FeedForwardNetAdapter(hidden_sizes=[4], batch_norm=True),
+    predictor = SurvivalPredictor(
+        input=FeedForwardNetBuilder(hidden_sizes=[4], batch_norm=True),
         loss=loss,
         early_stopping=True,
         early_stopping_patience=patience,
@@ -96,7 +97,7 @@ def test_early_stopping_restores_best_parameters_and_buffers(epochs, patience, w
 
 def test_no_early_stopping_keeps_final_weights():
     loss = ScheduledValidationLoss()
-    predictor = ad.SurvivalPredictor(loss=loss, epochs=3, batch_size=4,
+    predictor = SurvivalPredictor(loss=loss, epochs=3, batch_size=4,
                                      device="cpu", verbose=0)
     X = np.ones((4, 2), dtype=np.float32)
     predictor.train(X, np.ones(4, dtype=bool), np.ones(4))
@@ -134,7 +135,7 @@ class BatchLoss:
 def test_skipped_batches_report_the_actual_reasons(events, nonfinite_samples, expected, failed, bulk_batching):
     X = np.arange(len(events), dtype=np.float32).reshape(-1, 1)
     loss = BatchLoss(nonfinite_samples)
-    predictor = ad.SurvivalPredictor(loss=loss, epochs=1, batch_size=1,
+    predictor = SurvivalPredictor(loss=loss, epochs=1, batch_size=1,
                                      device="cpu", verbose=0, history=True,
                                      bulk_batching=bulk_batching, check_divergence="warn",
                                      skip_event_free_batches=True)
@@ -142,7 +143,7 @@ def test_skipped_batches_report_the_actual_reasons(events, nonfinite_samples, ex
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         if failed:
-            with pytest.raises(ad.FailedConvergence) as error:
+            with pytest.raises(FailedConvergence) as error:
                 predictor.train(X, np.array(events), np.ones(len(events)))
             message = str(error.value)
             assert "no usable training batches remain" in message
@@ -166,7 +167,7 @@ def test_skipped_batches_report_the_actual_reasons(events, nonfinite_samples, ex
 
 
 def test_zero_epochs_with_early_stopping_does_not_restore_missing_state():
-    predictor = ad.SurvivalPredictor(epochs=0, early_stopping=True, device="cpu", verbose=0)
+    predictor = SurvivalPredictor(epochs=0, early_stopping=True, device="cpu", verbose=0)
     predictor.train(np.ones((8, 2)), np.ones(8, dtype=bool), np.ones(8))
     assert hasattr(predictor, "model_")
 
@@ -175,7 +176,7 @@ def test_no_divergence_checks_optimizes_nonfinite_loss():
     def nonfinite_loss(model, X, event, time, *, check_divergence="raise"):
         return model.get_raw_params(X).square().mean() + float("nan")
 
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         loss=nonfinite_loss, check_divergence="no", epochs=1,
         batch_size=4, history=True, device="cpu", verbose=0,
     )
@@ -194,14 +195,14 @@ def test_no_divergence_checks_optimizes_nonfinite_loss():
 
 
 def test_raise_policy_rejects_nonfinite_loss_before_update():
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         loss=BatchLoss((0,)), check_divergence="raise", epochs=1, device="cpu",
     )
     X = np.zeros((4, 2), dtype=np.float32)
     predictor._init_model(X)
     predictor.train_history_ = []
     before = copy.deepcopy(predictor.model_.state_dict())
-    with pytest.raises(ad.FailedConvergence, match="non-finite loss"):
+    with pytest.raises(FailedConvergence, match="non-finite loss"):
         predictor.train(X, np.ones(4, dtype=bool), np.ones(4), warm_start=True)
     for key, value in predictor.model_.state_dict().items():
         torch.testing.assert_close(value, before[key], rtol=0, atol=0)
@@ -233,7 +234,7 @@ def test_bulk_batching_preserves_batches_weights_and_history(early_stopping, dev
                                                   for t in (Xb, eb, tb))))
             return model.get_raw_params(Xb).square().mean()
 
-        predictor = ad.SurvivalPredictor(
+        predictor = SurvivalPredictor(
             loss=recording_loss, device=device, batch_size=8, epochs=2,
             early_stopping=early_stopping, validation_ratio=0.25,
             preload_data=preload_data, data_loader_num_workers=num_workers,
@@ -267,7 +268,7 @@ def test_default_trains_event_free_batches_without_checking(events, bulk_batchin
         raise AssertionError("Training must not check for events by default")
 
     loss = BatchLoss()
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         loss=loss, epochs=1, batch_size=1, history=True,
         bulk_batching=bulk_batching, check_divergence="no")
     assert predictor.skip_event_free_batches is False

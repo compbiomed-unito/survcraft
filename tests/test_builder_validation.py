@@ -3,49 +3,67 @@ import pytest
 import torch
 from sklearn.base import clone
 
-from survcraft import adapters as ad
-from survcraft import survival_modules as sm
+from survcraft.builders import (
+    AcceleratedFailureTimeSurvivalBuilder,
+    BaseInputBuilder,
+    BaseSurvivalBuilder,
+    ExponentialSurvivalBuilder,
+    FeedForwardNetBuilder,
+    FractalNoiseSurvivalBuilder,
+    InverseGaussianSurvivalBuilder,
+    LevySurvivalBuilder,
+    LinearFunctionInputBuilder,
+    LogNormalSurvivalBuilder,
+    MixtureSurvivalBuilder,
+    ProportionalHazardSurvivalBuilder,
+    StepExpSurvivalBuilder,
+    WeibullSurvivalBuilder,
+)
+from survcraft.estimators import SurvivalPredictor
+from survcraft.model import TorchModel
+from survcraft import survival as sm
+from survcraft.survival.modes import CAUSE_MODES
 
 
-COMPOSITE_ADAPTERS = [
-    ad.ProportionalHazardSurvivalAdapter,
-    ad.AcceleratedFailureTimeSurvivalAdapter,
-    ad.MixtureSurvivalAdapter,
+COMPOSITE_BUILDERS = [
+    ProportionalHazardSurvivalBuilder,
+    AcceleratedFailureTimeSurvivalBuilder,
+    MixtureSurvivalBuilder,
 ]
 
 
-@pytest.mark.parametrize("base_class", [ad.BaseInputAdapter, ad.BaseSurvivalAdapter])
-def test_base_adapters_are_abstract(base_class):
+@pytest.mark.parametrize("base_class", [BaseInputBuilder, BaseSurvivalBuilder])
+def test_base_builders_are_abstract(base_class):
     with pytest.raises(TypeError, match="abstract.*module_class"):
         base_class()
 
-    class MissingModuleAdapter(base_class):
+    class MissingModuleBuilder(base_class):
         pass
 
     with pytest.raises(TypeError, match="abstract.*module_class"):
-        MissingModuleAdapter()
+        MissingModuleBuilder()
 
 
-@pytest.mark.parametrize("adapter_class", [
-    ad.LinearFunctionInputAdapter,
-    ad.FeedForwardNetAdapter,
-    ad.ExponentialSurvivalAdapter,
-    ad.StepExpSurvivalAdapter,
+@pytest.mark.parametrize("builder_class", [
+    LinearFunctionInputBuilder,
+    FeedForwardNetBuilder,
+    ExponentialSurvivalBuilder,
+    StepExpSurvivalBuilder,
 ])
-def test_module_class_attribute_satisfies_abstract_contract(adapter_class):
-    adapter = clone(adapter_class())
-    assert isinstance(adapter.module_class, type)
-    assert issubclass(adapter.module_class, torch.nn.Module)
-    assert "module_class" not in adapter.get_params()
+def test_module_class_attribute_satisfies_abstract_contract(builder_class):
+    builder = clone(builder_class())
+    assert isinstance(builder.module_class, type)
+    assert issubclass(builder.module_class, torch.nn.Module)
+    assert "module_class" not in builder.get_params()
 
 
-@pytest.mark.parametrize("adapter_class", COMPOSITE_ADAPTERS)
+@pytest.mark.parametrize("builder_class", COMPOSITE_BUILDERS)
 @pytest.mark.parametrize("use_data", [False, True])
-def test_default_baselines_construct_and_predict(adapter_class, use_data):
-    adapter = adapter_class()
+def test_default_baselines_construct_and_predict(builder_class, use_data):
+    builder = builder_class()
     event = np.ones(20, dtype=bool) if use_data else None
     time = np.linspace(0.1, 2, 20) if use_data else None
-    module = clone(adapter).get_module(event, time).eval()
+    module = clone(builder).get_module(event, time).eval()
     raw = torch.zeros(3, module.get_param_number())
     survival = module("survival", raw, torch.tensor([0.0, 0.5, 2.0]))
     assert survival.shape == (3, 3)
@@ -55,18 +73,18 @@ def test_default_baselines_construct_and_predict(adapter_class, use_data):
 
 
 def test_default_baselines_are_independent():
-    for adapter_class in COMPOSITE_ADAPTERS:
-        first, second = adapter_class(), adapter_class()
-        if adapter_class is ad.MixtureSurvivalAdapter:
+    for builder_class in COMPOSITE_BUILDERS:
+        first, second = builder_class(), builder_class()
+        if builder_class is MixtureSurvivalBuilder:
             assert len(first.baselines) == 3
             assert len({id(b) for b in first.baselines + second.baselines}) == 6
         else:
             assert first.baseline is not second.baseline
 
 
-@pytest.mark.parametrize("adapter_class", COMPOSITE_ADAPTERS[:2])
-def test_default_baseline_parameters_are_trainable(adapter_class):
-    module = adapter_class(baseline=ad.ExponentialSurvivalAdapter()).get_module(None, None)
+@pytest.mark.parametrize("builder_class", COMPOSITE_BUILDERS[:2])
+def test_default_baseline_parameters_are_trainable(builder_class):
+    module = builder_class(baseline=ExponentialSurvivalBuilder()).get_module(None, None)
     assert isinstance(module.baseline_params, torch.nn.Parameter)
     raw = torch.zeros(2, module.get_param_number(), requires_grad=True)
     module("survival", raw, torch.tensor([0.5, 2.0])).sum().backward()
@@ -74,11 +92,11 @@ def test_default_baseline_parameters_are_trainable(adapter_class):
     assert torch.isfinite(raw.grad).all()
 
 
-@pytest.mark.parametrize("adapter_class", COMPOSITE_ADAPTERS[:2])
+@pytest.mark.parametrize("builder_class", COMPOSITE_BUILDERS[:2])
 @pytest.mark.parametrize("baseline_params", [[0.5], np.array([0.5], dtype=np.float64)])
-def test_fixed_baseline_parameters_control_predictions(adapter_class, baseline_params):
-    module = adapter_class(
-        baseline=ad.ExponentialSurvivalAdapter(), baseline_params=baseline_params
+def test_fixed_baseline_parameters_control_predictions(builder_class, baseline_params):
+    module = builder_class(
+        baseline=ExponentialSurvivalBuilder(), baseline_params=baseline_params
     ).get_module(None, None).eval()
     torch.testing.assert_close(module.baseline_params, torch.tensor([0.5]))
     assert not module.baseline_params.requires_grad
@@ -93,26 +111,26 @@ def test_fixed_baseline_parameters_control_predictions(adapter_class, baseline_p
     assert torch.isfinite(raw.grad).all()
 
 
-@pytest.mark.parametrize("adapter_class", COMPOSITE_ADAPTERS[:2])
+@pytest.mark.parametrize("builder_class", COMPOSITE_BUILDERS[:2])
 @pytest.mark.parametrize("baseline_params", [0.5, [], [0.5, 1.0], [[0.5]]])
-def test_invalid_baseline_parameter_shape_rejected(adapter_class, baseline_params):
+def test_invalid_baseline_parameter_shape_rejected(builder_class, baseline_params):
     with pytest.raises(ValueError, match="bad baseline_params shape"):
-        adapter_class(
-            baseline=ad.ExponentialSurvivalAdapter(), baseline_params=baseline_params
+        builder_class(
+            baseline=ExponentialSurvivalBuilder(), baseline_params=baseline_params
         ).get_module(None, None)
 
 
-@pytest.mark.parametrize("baselines", [[], (), [ad.ExponentialSurvivalAdapter()], (ad.ExponentialSurvivalAdapter(),)])
+@pytest.mark.parametrize("baselines", [[], (), [ExponentialSurvivalBuilder()], (ExponentialSurvivalBuilder(),)])
 def test_mixture_requires_at_least_two_components(baselines):
     with pytest.raises(ValueError, match="baselines.*at least two"):
-        ad.MixtureSurvivalAdapter(baselines=baselines).get_module(None, None)
+        MixtureSurvivalBuilder(baselines=baselines).get_module(None, None)
 
 
 @pytest.mark.parametrize("sequence_class", [list, tuple])
 def test_two_component_mixture_matches_weighted_baselines(sequence_class):
-    baseline = ad.ExponentialSurvivalAdapter().get_module(None, None)
-    mixture = ad.MixtureSurvivalAdapter(baselines=sequence_class([
-        ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()
+    baseline = ExponentialSurvivalBuilder().get_module(None, None)
+    mixture = MixtureSurvivalBuilder(baselines=sequence_class([
+        ExponentialSurvivalBuilder(), ExponentialSurvivalBuilder()
     ])).get_module(None, None)
     times = torch.tensor([0.0, 0.5, 2.0])
     logits = torch.tensor([[-1.0, 0.5], [0.5, -1.0]])
@@ -125,7 +143,7 @@ def test_two_component_mixture_matches_weighted_baselines(sequence_class):
         first = baseline(mode, first_raw, t)
         second = baseline(mode, second_raw, t)
         w = weights if t is None else weights.unsqueeze(-1)
-        if mode in sm.CAUSE_MODES:
+        if mode in CAUSE_MODES:
             w = w.unsqueeze(-1)  # unit cause axis of single-risk modules
         expected = w[:, 0] * first + w[:, 1] * second
         torch.testing.assert_close(mixture(mode, mixture_raw, t), expected)
@@ -148,12 +166,12 @@ def test_two_component_mixture_matches_weighted_baselines(sequence_class):
 ])
 def test_invalid_step_breaks_rejected(breaks, message):
     with pytest.raises(ValueError, match=message):
-        ad.StepExpSurvivalAdapter(breaks=breaks).get_module(None, None)
+        StepExpSurvivalBuilder(breaks=breaks).get_module(None, None)
 
 
 @pytest.mark.parametrize("breaks", [2, np.int64(3), [0, 0.5, 1], np.array([0, 1]), [0, 1e-8]])
 def test_valid_step_breaks_construct(breaks):
-    module = ad.StepExpSurvivalAdapter(breaks=breaks).get_module(None, None)
+    module = StepExpSurvivalBuilder(breaks=breaks).get_module(None, None)
     result = module("survival", torch.zeros(2, module.get_param_number()), torch.tensor([0.0, 0.5, 2.0]))
     assert torch.isfinite(result).all()
 
@@ -172,16 +190,16 @@ def test_valid_step_breaks_construct(breaks):
     ([True, True], [1j, 2j], "finite nonnegative"),
     ([True, True], [True, False], "finite nonnegative"),
 ])
-@pytest.mark.parametrize("adapter", [
-    ad.ExponentialSurvivalAdapter(), ad.WeibullSurvivalAdapter(),
-    ad.LogNormalSurvivalAdapter(), ad.LevySurvivalAdapter(),
-    ad.InverseGaussianSurvivalAdapter(), ad.FractalNoiseSurvivalAdapter(),
-    ad.StepExpSurvivalAdapter(), ad.StepExpSurvivalAdapter(breaks=[0, 1]),
-    *(cls() for cls in COMPOSITE_ADAPTERS),
+@pytest.mark.parametrize("builder", [
+    ExponentialSurvivalBuilder(), WeibullSurvivalBuilder(),
+    LogNormalSurvivalBuilder(), LevySurvivalBuilder(),
+    InverseGaussianSurvivalBuilder(), FractalNoiseSurvivalBuilder(),
+    StepExpSurvivalBuilder(), StepExpSurvivalBuilder(breaks=[0, 1]),
+    *(cls() for cls in COMPOSITE_BUILDERS),
 ])
-def test_shared_event_time_validation(adapter, event, time, message):
+def test_shared_event_time_validation(builder, event, time, message):
     with pytest.raises(ValueError, match=message):
-        adapter.get_module(event, time)
+        builder.get_module(event, time)
 
 
 @pytest.mark.parametrize("event, time, message", [
@@ -192,35 +210,35 @@ def test_shared_event_time_validation(adapter, event, time, message):
 ])
 def test_invalid_event_data_for_breaks_rejected(event, time, message):
     with pytest.raises(ValueError, match=message):
-        ad.StepExpSurvivalAdapter().get_module(event, time)
+        StepExpSurvivalBuilder().get_module(event, time)
 
 
-@pytest.mark.parametrize("adapter", [
-    ad.ExponentialSurvivalAdapter(),
-    ad.StepExpSurvivalAdapter(breaks=[0, 1]),
-    ad.ProportionalHazardSurvivalAdapter(baseline=ad.ExponentialSurvivalAdapter()),
-    ad.AcceleratedFailureTimeSurvivalAdapter(baseline=ad.ExponentialSurvivalAdapter()),
-    ad.MixtureSurvivalAdapter(baselines=[
-        ad.ExponentialSurvivalAdapter(), ad.ExponentialSurvivalAdapter()
+@pytest.mark.parametrize("builder", [
+    ExponentialSurvivalBuilder(),
+    StepExpSurvivalBuilder(breaks=[0, 1]),
+    ProportionalHazardSurvivalBuilder(baseline=ExponentialSurvivalBuilder()),
+    AcceleratedFailureTimeSurvivalBuilder(baseline=ExponentialSurvivalBuilder()),
+    MixtureSurvivalBuilder(baselines=[
+        ExponentialSurvivalBuilder(), ExponentialSurvivalBuilder()
     ]),
 ])
 @pytest.mark.parametrize("event, time", [
     (None, None), (np.array([], dtype=bool), []), ([False, False], [0, 2]),
 ])
-def test_adapters_without_derived_breaks_accept_event_free_data(adapter, event, time):
-    assert isinstance(adapter.get_module(event, time), sm.BaseSurvivalModule)
+def test_builders_without_derived_breaks_accept_event_free_data(builder, event, time):
+    assert isinstance(builder.get_module(event, time), sm.BaseSurvivalModule)
 
 
 def test_duplicate_quantiles_warn_when_enough_breaks_remain():
-    adapter = ad.StepExpSurvivalAdapter(breaks=4)
+    builder = StepExpSurvivalBuilder(breaks=4)
     with pytest.warns(UserWarning, match="only 2 unique breaks"):
-        module = adapter.get_module(np.ones(4, dtype=bool), np.array([1, 1, 1, 2]))
+        module = builder.get_module(np.ones(4, dtype=bool), np.array([1, 1, 1, 2]))
     actual, _ = module._get_time_breaks()
     torch.testing.assert_close(actual, torch.tensor([0.0, 1.25]))
 
 
 def test_break_quantiles_use_only_observed_events():
-    breaks = ad.StepExpSurvivalAdapter.preprocess_breaks(
+    breaks = StepExpSurvivalBuilder.preprocess_breaks(
         3, np.array([True, False, True, True]), np.array([1, 100, 2, 3])
     )
     torch.testing.assert_close(breaks, torch.tensor([0, 5 / 3, 7 / 3]))
@@ -232,34 +250,34 @@ def test_direct_step_module_rejects_invalid_breaks(breaks):
         sm.StepExpSurvivalModule(breaks)
 
 
-@pytest.mark.parametrize("adapter_class, expected", [
-    (ad.FeedForwardNetAdapter, False),
-    (ad.ExponentialSurvivalAdapter, False),
-    (ad.LinearFunctionInputAdapter, True),
-    (ad.FractalNoiseSurvivalAdapter, True),
+@pytest.mark.parametrize("builder_class, expected", [
+    (FeedForwardNetBuilder, False),
+    (ExponentialSurvivalBuilder, False),
+    (LinearFunctionInputBuilder, True),
+    (FractalNoiseSurvivalBuilder, True),
 ])
-def test_simulation_only_is_class_attribute(adapter_class, expected):
-    adapter = clone(adapter_class())
-    assert adapter.simulation_only is expected
-    assert "simulation_only" not in adapter.get_params()
+def test_simulation_only_is_class_attribute(builder_class, expected):
+    builder = clone(builder_class())
+    assert builder.simulation_only is expected
+    assert "simulation_only" not in builder.get_params()
 
 
 @pytest.mark.parametrize("options, path", [
-    ({"input": ad.LinearFunctionInputAdapter()}, "input"),
-    ({"survival": ad.FractalNoiseSurvivalAdapter()}, "survival"),
-    ({"survival": ad.ProportionalHazardSurvivalAdapter(
-        baseline=ad.FractalNoiseSurvivalAdapter())}, "survival.baseline"),
-    ({"survival": ad.AcceleratedFailureTimeSurvivalAdapter(
-        baseline=ad.FractalNoiseSurvivalAdapter())}, "survival.baseline"),
-    ({"survival": ad.MixtureSurvivalAdapter(baselines=[
-        ad.ExponentialSurvivalAdapter(),
-        ad.ProportionalHazardSurvivalAdapter(
-            baseline=ad.FractalNoiseSurvivalAdapter()),
+    ({"input": LinearFunctionInputBuilder()}, "input"),
+    ({"survival": FractalNoiseSurvivalBuilder()}, "survival"),
+    ({"survival": ProportionalHazardSurvivalBuilder(
+        baseline=FractalNoiseSurvivalBuilder())}, "survival.baseline"),
+    ({"survival": AcceleratedFailureTimeSurvivalBuilder(
+        baseline=FractalNoiseSurvivalBuilder())}, "survival.baseline"),
+    ({"survival": MixtureSurvivalBuilder(baselines=[
+        ExponentialSurvivalBuilder(),
+        ProportionalHazardSurvivalBuilder(
+            baseline=FractalNoiseSurvivalBuilder()),
     ])}, "survival.baselines[1].baseline"),
 ])
 @pytest.mark.parametrize("entry_point", ["fit", "train", "warm_start"])
-def test_predictor_rejects_simulation_only_adapters(options, path, entry_point):
-    predictor = ad.SurvivalPredictor(**options)
+def test_predictor_rejects_simulation_only_builders(options, path, entry_point):
+    predictor = SurvivalPredictor(**options)
     X = np.ones((4, 2), dtype=np.float32)
     event = np.ones(4, dtype=bool)
     time = np.arange(1, 5, dtype=np.float32)
@@ -278,8 +296,8 @@ def test_predictor_rejects_simulation_only_adapters(options, path, entry_point):
 
 def test_divergence_report_with_per_sample_times():
     import torch
-    from survcraft import adapters as ad, survival_modules as sm
-    model = ad.TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
+    from survcraft import survival as sm
+    model = TorchModel(torch.nn.Identity(), sm.ExponentialSurvivalModule())
     times = torch.tensor([[0.5, 0.7], [1.5, 1.7], [2.5, 2.7]])
     preds = torch.ones(3, 2, 2)  # per-sample times with a cause axis
     preds[1, 0, 1] = float("nan")

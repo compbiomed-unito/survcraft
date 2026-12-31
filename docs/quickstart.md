@@ -22,8 +22,9 @@ time; `False` indicates right censoring.
 ```python
 import numpy as np
 
-from survcraft import adapters as ad
-from survcraft import loss_modules as lm
+from survcraft import builders as bd
+from survcraft.estimators import SurvivalPredictor
+from survcraft import losses as lm
 
 rng = np.random.default_rng(0)
 X = rng.normal(size=(128, 4)).astype(np.float32)
@@ -31,9 +32,9 @@ y = np.zeros(128, dtype=[("event", "?"), ("time", "f4")])
 y["event"] = rng.random(128) < 0.7
 y["time"] = rng.uniform(0.1, 5.0, size=128)
 
-model = ad.SurvivalPredictor(
-    input=ad.FeedForwardNetAdapter(hidden_sizes=[16, 16]),
-    survival=ad.WeibullSurvivalAdapter(),
+model = SurvivalPredictor(
+    input=bd.FeedForwardNetBuilder(hidden_sizes=[16, 16]),
+    survival=bd.WeibullSurvivalBuilder(),
     loss=lm.FullLikelihoodLoss(),
     epochs=10,
     batch_size=32,
@@ -80,8 +81,8 @@ plt.ylabel("Survival probability")
 This uses a positive time grid because some Weibull predictions are singular at
 time zero. The general `plot_outputs` helper includes zero in its time grid.
 
-See {py:class}`survcraft.adapters.SurvivalPredictor` for training options and
-{py:meth}`survcraft.adapters.SurvivalEstimator.predict` for prediction modes.
+See {py:class}`survcraft.estimators.SurvivalPredictor` for training options and
+{py:meth}`survcraft.estimators.SurvivalEstimator.predict` for prediction modes.
 
 ## Load a dataset
 

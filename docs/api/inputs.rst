@@ -1,6 +1,6 @@
 Input modules
 =============
 
-.. automodule:: survcraft.input_modules
+.. automodule:: survcraft.inputs
    :members: FeedForwardNet, LinearFunctionInputModule
    :show-inheritance:

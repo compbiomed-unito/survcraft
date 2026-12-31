@@ -2,7 +2,7 @@
 
 SurvCraft is a Python library for building survival prediction models with
 PyTorch. It provides composable neural network input modules, survival
-distribution modules, loss functions, and scikit-learn-style adapters for
+distribution modules, loss functions, and scikit-learn-style estimators for
 training models on right-censored time-to-event data.
 
 The package is intended for research and experimentation where the model
@@ -32,11 +32,11 @@ GitHub Pages setup.
 - PyTorch modules for common survival distributions, including exponential,
   Weibull, log-normal, Levy, inverse Gaussian, proportional hazards, accelerated 
   failure time, and mixtures.
-- Scikit-learn-compatible adapters for assembling and fitting survival
-  predictors.
+- Scikit-learn-compatible estimators that assemble survival predictors from
+  builders and fit them.
 - Loss modules for full likelihood, partial likelihood, Brier score,
   squared loss, and batch-time classification losses.
-- A simple feed-forward input adapter plus lower-level module APIs for custom
+- A simple feed-forward input builder plus lower-level module APIs for custom
   input networks and custom survival modules.
 - Optional plotting helpers for model outputs and training histories.
 
@@ -73,15 +73,16 @@ SurvSet datasets.
 
 The high-level API combines three parts:
 
-1. an input adapter that maps features to raw survival parameters,
-2. a survival adapter that turns parameters into a survival distribution, and
+1. an input builder that maps features to raw survival parameters,
+2. a survival builder that turns parameters into a survival distribution, and
 3. a loss module used during training.
 
 ```python
 import numpy as np
 
-from survcraft import adapters as ad
-from survcraft import loss_modules as lm
+from survcraft import builders as bd
+from survcraft.estimators import SurvivalPredictor
+from survcraft import losses as lm
 
 rng = np.random.default_rng(0)
 
@@ -90,9 +91,9 @@ y = np.zeros(128, dtype=[("event", "?"), ("time", "f4")])
 y["event"] = rng.random(128) < 0.7
 y["time"] = rng.uniform(0.1, 5.0, size=128)
 
-model = ad.SurvivalPredictor(
-    input=ad.FeedForwardNetAdapter(hidden_sizes=[16, 16]),
-    survival=ad.WeibullSurvivalAdapter(),
+model = SurvivalPredictor(
+    input=bd.FeedForwardNetBuilder(hidden_sizes=[16, 16]),
+    survival=bd.WeibullSurvivalBuilder(),
     loss=lm.FullLikelihoodLoss(),
     epochs=50,
     batch_size=32,
@@ -116,33 +117,33 @@ This follows the common `scikit-survival` target convention.
 
 ## Core Concepts
 
-### Input adapters
+### Input builders
 
-Input adapters construct PyTorch modules that map feature vectors to the raw
+Input builders construct PyTorch modules that map feature vectors to the raw
 parameters required by a survival module.
 
-- `FeedForwardNetAdapter` builds a configurable multilayer perceptron.
-- `LinearFunctionInputAdapter` is useful for deterministic simulations and
+- `FeedForwardNetBuilder` builds a configurable multilayer perceptron.
+- `LinearFunctionInputBuilder` is useful for deterministic simulations and
   simple baseline models.
 
-Custom input models can be integrated by following the adapter pattern in
-`survcraft.adapters.BaseInputAdapter`.
+Custom input models can be integrated by following the builder pattern in
+`survcraft.builders.BaseInputBuilder`.
 
-### Survival adapters
+### Survival builders
 
-Survival adapters construct the survival distribution module used by the model.
-Available adapters include:
+Survival builders construct the survival distribution module used by the model.
+Available builders include:
 
-- `ExponentialSurvivalAdapter`
-- `WeibullSurvivalAdapter`
-- `LogNormalSurvivalAdapter`
-- `LevySurvivalAdapter`
-- `InverseGaussianSurvivalAdapter`
-- `StepExpSurvivalAdapter`
-- `ProportionalHazardSurvivalAdapter`
-- `AcceleratedFailureTimeSurvivalAdapter`
-- `MixtureSurvivalAdapter`
-- `FractalNoiseSurvivalAdapter`
+- `ExponentialSurvivalBuilder`
+- `WeibullSurvivalBuilder`
+- `LogNormalSurvivalBuilder`
+- `LevySurvivalBuilder`
+- `InverseGaussianSurvivalBuilder`
+- `StepExpSurvivalBuilder`
+- `ProportionalHazardSurvivalBuilder`
+- `AcceleratedFailureTimeSurvivalBuilder`
+- `MixtureSurvivalBuilder`
+- `FractalNoiseSurvivalBuilder`
 
 The resulting model can predict distribution quantities such as survival,
 failure, density, hazard, expected time, and median time when implemented by the
@@ -150,7 +151,7 @@ selected survival module.
 
 ### Loss modules
 
-Training losses live in `survcraft.loss_modules`. The main public losses are:
+Training losses live in `survcraft.losses`. The main public losses are:
 
 - `FullLikelihoodLoss`
 - `PartialLikelihoodLoss`
@@ -179,6 +180,38 @@ from survcraft import plotting
 plotting.plot_outputs(model, X[:20])
 plotting.plot_training_history(model)
 ```
+
+## Visual editor
+
+Predictors can also be assembled visually in a Jupyter notebook (JupyterLab,
+Notebook 7 or VS Code). Install the optional editor dependencies:
+
+```bash
+pip install "survcraft[editor]"
+```
+
+```python
+from survcraft.editor import edit_model
+
+editor = edit_model(model)  # or edit_model() for the default predictor
+```
+
+The predictor is drawn as a left-to-right data flow: features enter the input
+builder, its raw parameters feed the survival builder, and the predicted
+distribution feeds the losses, which are summed with their coefficients. Modules
+are boxes; mixtures, competing risks, proportional hazards and accelerated
+failure time models contain their components, and the lines carry the width of
+the parameter vectors passed between modules (the feature width is shown as `d`
+unless the model is fitted or `n_features=` is given). Click an empty slot or
+the ⇄ button of a box to choose a module, ⚙ to edit its parameters and ✕ to
+remove it; Undo and Redo are in the toolbar.
+
+Each click on "Save changes" builds a new, unfitted predictor in
+`editor.model` and the matching Python code in `editor.code`;
+`edit_model(model, on_save=callback)` also calls `callback(model)`. A notebook
+cannot pause a cell until a button is clicked, so read `editor.model` after
+saving. The editor uses no external resources. User-defined builders are not
+listed yet.
 
 ## Tutorials
 

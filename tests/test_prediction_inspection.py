@@ -2,13 +2,15 @@ import numpy as np
 import pytest
 import torch
 
-from survcraft import adapters as ad
-from survcraft import survival_modules as sm
+from survcraft.builders import FeedForwardNetBuilder
+from survcraft.estimators import SurvivalPredictor
+from survcraft.model import TorchModel
+from survcraft import survival as sm
 
 
 @pytest.mark.parametrize("policy", ["raise", "warn", "no"])
 def test_predict_params_returns_numpy_dictionary(policy):
-    predictor = ad.SurvivalPredictor(check_divergence=policy)
+    predictor = SurvivalPredictor(check_divergence=policy)
     X = np.zeros((3, 2), dtype=np.float32)
     predictor._init_model(X)
 
@@ -27,7 +29,7 @@ def test_params_checks_transformed_values_and_names(policy):
         sm.FreeParameter("finite"),
         sm.PositiveParameter("overflow", func=torch.exp),
     ])
-    model = ad.TorchModel(torch.nn.Identity(), survival)
+    model = TorchModel(torch.nn.Identity(), survival)
     raw = torch.tensor([[1.0, 1000.0]])
 
     if policy == "raise":
@@ -50,7 +52,7 @@ def test_params_checks_transformed_values_and_names(policy):
 @pytest.mark.parametrize("policy", ["raise", "warn", "no"])
 @pytest.mark.parametrize("scalar", [True, False])
 def test_nonfinite_time_predictions_have_correct_diagnostics(policy, scalar):
-    model = ad.TorchModel(torch.nn.Identity(), sm.WeibullSurvivalModule())
+    model = TorchModel(torch.nn.Identity(), sm.WeibullSurvivalModule())
     # softplus(0) < 1 gives infinite hazard at zero; shape > 1 remains finite.
     raw = torch.tensor([[0.0, 0.0], [0.0, 2.0]])
     times = torch.tensor(0.0 if scalar else [0.0, 1.0])
@@ -74,7 +76,7 @@ def test_nonfinite_time_predictions_have_correct_diagnostics(policy, scalar):
 
 
 def test_distribution_inspection_disables_dropout_and_preserves_batch_norm_state():
-    predictor = ad.SurvivalPredictor(input=ad.FeedForwardNetAdapter(
+    predictor = SurvivalPredictor(input=FeedForwardNetBuilder(
         hidden_sizes=[8], dropout=0.5, batch_norm=True))
     X = np.arange(32, dtype=np.float32).reshape(8, 4) / 10
     predictor._init_model(X)

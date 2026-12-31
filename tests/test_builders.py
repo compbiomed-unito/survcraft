@@ -1,20 +1,21 @@
 import numpy as np
 import pytest
 
-from survcraft import adapters as ad
+from survcraft.estimators import SurvivalPredictor, SurvivalSimulator
+from survcraft.model import check_divergence_values
 
 @pytest.mark.parametrize("warm_start", [True, False])
 @pytest.mark.parametrize("early_stopping", [True, False])
 @pytest.mark.parametrize("gradient_clipping", [True, False])
 @pytest.mark.parametrize("preload_data", [True, False])
 @pytest.mark.parametrize("history", [True, False])
-@pytest.mark.parametrize("check_divergence", ad.check_divergence_values)
+@pytest.mark.parametrize("check_divergence", check_divergence_values)
 def test_default_simulator_and_predictor_training_parameters_work_together(history, check_divergence, preload_data, gradient_clipping, early_stopping, warm_start):
     rng = np.random.default_rng(1)
     X = rng.normal(size=(72, 3)).astype(np.float32)
     times = np.linspace(0.0, 2.5, 32, dtype=np.float32)
 
-    simulator = ad.SurvivalSimulator(device="cpu", check_divergence="warn")
+    simulator = SurvivalSimulator(device="cpu", check_divergence="warn")
     y = simulator.simulate(X=X, times=times, seed=7)
     y_again = simulator.simulate(X=X, times=times, seed=7)
 
@@ -24,7 +25,7 @@ def test_default_simulator_and_predictor_training_parameters_work_together(histo
     assert (y["time"] >= 0.0).all()
     assert y["event"].any()
 
-    predictor = ad.SurvivalPredictor(
+    predictor = SurvivalPredictor(
         device="cpu",
         verbose=0,
         batch_size=64,
@@ -60,7 +61,7 @@ def test_default_simulator_and_predictor_training_parameters_work_together(histo
 
 
 def test_invalid_check_divergence_is_rejected_when_model_is_initialized():
-    simulator = ad.SurvivalSimulator(check_divergence="invalid")
+    simulator = SurvivalSimulator(check_divergence="invalid")
 
     with pytest.raises(ValueError, match="check_divergence"):
         simulator.predict("failure", np.zeros((2, 1), dtype=np.float32), np.array([1.0]))

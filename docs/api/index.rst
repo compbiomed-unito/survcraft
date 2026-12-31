@@ -8,10 +8,12 @@ module references for distribution mathematics and loss definitions.
 .. toctree::
    :maxdepth: 2
 
-   adapters
+   estimators
+   builders
    inputs
    survival
    losses
    plotting
+   editor
    datasets
    utilities

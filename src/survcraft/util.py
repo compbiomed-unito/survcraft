@@ -4,17 +4,20 @@ r"""Discovery, data preparation, and plotting support utilities.
 import numpy as np
 import torch
 import inspect
-from . import adapters, loss_modules, survival_modules#, input_modules
+from . import builders, losses
 
-def get_subclasses_in_module(module, base_class):
+def get_subclasses_in_module(module, base_class, include_abstract=False):
     r"""Find locally defined subclasses of a supplied base class.
 
     Parameters
     ----------
     module : module
-        Python module to inspect.
+        Python module or package to inspect; for a package, the classes
+        it exposes that are defined in its submodules.
     base_class : type
         Parent class to match; the parent itself is excluded.
+    include_abstract : bool, default=False
+        Also yield classes marked abstract by inspect.isabstract.
 
     Returns
     -------
@@ -23,41 +26,43 @@ def get_subclasses_in_module(module, base_class):
 
     Notes
     -----
-    Abstract classes and classes imported from another module are excluded. 
-    Inherited stubs do not make a class abstract unless the Python ABC 
-    machinery marks it so.
+    Classes defined outside the module (or package) are excluded, and so are abstract
+    classes unless include_abstract is True. Inherited stubs do not make a
+    class abstract unless the Python ABC machinery marks it so.
     """
 
+    prefix = module.__name__ + "."
     for _, obj in inspect.getmembers(module, inspect.isclass):
-        if obj.__module__ == module.__name__ and issubclass(obj, base_class) and obj is not base_class:
-            if not inspect.isabstract(obj):
+        local = obj.__module__ == module.__name__ or obj.__module__.startswith(prefix)
+        if local and issubclass(obj, base_class) and obj is not base_class:
+            if include_abstract or not inspect.isabstract(obj):
                 yield obj
 
-def get_input_adapters(include_simulation=False):
+def get_input_builders(include_simulation=False):
     return [
-        ia for ia in get_subclasses_in_module(adapters, adapters.BaseInputAdapter)
+        ia for ia in get_subclasses_in_module(builders, builders.BaseInputBuilder)
         if include_simulation or not ia.simulation_only
     ]
 
-def get_survival_adapters(include_simulation=False):
-    r"""List concrete survival adapter classes defined in adapters.
+def get_survival_builders(include_simulation=False):
+    r"""List concrete survival builder classes defined in builders.
 
     Returns
     -------
     list of type
-        Locally defined subclasses of BaseSurvivalAdapter.
+        Locally defined subclasses of BaseSurvivalBuilder.
 
     See Also
     --------
     get_subclasses_in_module : Discovery rules.
     """
     return [
-        sa for sa in get_subclasses_in_module(adapters, adapters.BaseSurvivalAdapter)
+        sa for sa in get_subclasses_in_module(builders, builders.BaseSurvivalBuilder)
         if include_simulation or not sa.simulation_only
     ]
 
 def get_loss_modules():
-    r"""List concrete survival loss classes defined in loss_modules.
+    r"""List concrete survival loss classes exposed by the losses package.
 
     Returns
     -------
@@ -68,7 +73,7 @@ def get_loss_modules():
     --------
     get_subclasses_in_module : Discovery rules.
     """
-    return get_subclasses_in_module(loss_modules, loss_modules.BaseSurvivalLoss)
+    return get_subclasses_in_module(losses, losses.BaseSurvivalLoss)
 
 def get_quantiles(x, n, drop_extremes=True):
     r"""Compute evenly spaced quantiles using the input backend.
